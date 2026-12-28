@@ -7,11 +7,15 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use flagme_iam::probe::{ProbeError, check, pool};
+use flagme_iam::probe::{self, ProbeError, check, pool};
 use native_tls::{Identity, TlsAcceptor};
 use service_core::db::{DbSettings, connect_options};
+use service_core::health::health_reporter;
 
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 
@@ -187,4 +191,58 @@ async fn unreachable_server_ends_in_time() {
         ProbeError::Timeout | ProbeError::Network(_)
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn probe_keeps_running_and_reconnects() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.unwrap().write_all(b"N");
+        }
+    });
+    let settings = DbSettings {
+        host: "localhost".into(),
+        port,
+        database: "flagme".into(),
+        user: "iam_app".into(),
+        ca_file: None,
+    };
+    let (reporter, _service) = health_reporter();
+    let task = tokio::spawn(probe::run(
+        pool(connect_options(&settings, "geheim", "test")),
+        reporter,
+    ));
+    for _ in 0..80 {
+        if attempts.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "neuer Versuch nach Fehler"
+    );
+    assert!(!task.is_finished());
+    task.abort();
+}
+
+#[test]
+fn log_messages_name_no_credentials() {
+    let errors = [
+        ProbeError::Timeout,
+        ProbeError::Tls,
+        ProbeError::from_sqlstate(Some("28P01")),
+    ];
+    for error in errors {
+        let text = error.to_string();
+        assert!(
+            !text.contains("geheim") && !text.contains("iam_app"),
+            "{text}"
+        );
+    }
 }

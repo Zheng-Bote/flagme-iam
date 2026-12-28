@@ -11,11 +11,13 @@ use crate::MIN_SCHEMA_VERSION;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// SQLSTATE `undefined_table`: Es lief noch keine Migration.
+const UNDEFINED_TABLE: &str = "42P01";
 
 /// Ursache ohne Host, Rolle oder Text des Servers, damit sie ins Log darf.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeError {
-    #[error("Zeitüberschreitung")]
+    #[error("Zeitüberschreitung oder Server nicht erreichbar")]
     Timeout,
     #[error("TLS nicht möglich oder Zertifikat ungültig")]
     Tls,
@@ -29,15 +31,23 @@ pub enum ProbeError {
     Other,
 }
 
+impl ProbeError {
+    #[must_use]
+    pub fn from_sqlstate(code: Option<&str>) -> Self {
+        match code {
+            Some(UNDEFINED_TABLE) => Self::SchemaTooOld { found: 0 },
+            code => Self::Database(code.unwrap_or("?").to_owned()),
+        }
+    }
+}
+
 impl From<sqlx::Error> for ProbeError {
     fn from(error: sqlx::Error) -> Self {
         match error {
             sqlx::Error::PoolTimedOut => Self::Timeout,
             sqlx::Error::Tls(_) => Self::Tls,
             sqlx::Error::Io(e) => Self::Network(e.kind()),
-            sqlx::Error::Database(e) => {
-                Self::Database(e.code().map_or_else(|| "?".into(), |c| c.into_owned()))
-            }
+            sqlx::Error::Database(e) => Self::from_sqlstate(e.code().as_deref()),
             _ => Self::Other,
         }
     }

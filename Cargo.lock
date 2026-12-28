@@ -385,6 +385,7 @@ dependencies = [
  "flagme-service-core",
  "native-tls",
  "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -398,7 +399,7 @@ dependencies = [
 [[package]]
 name = "flagme-service-core"
 version = "0.1.0"
-source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.1.0#5687354ebc428fe289748972be1467a00083c2cf"
+source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.1.0#5a0e6d3eb5c70f6314184931499b1f4ffc09984a"
 dependencies = [
  "base64",
  "chacha20poly1305",

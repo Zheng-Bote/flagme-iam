@@ -16,9 +16,14 @@ fn health_entries_follow_the_cause() {
             Serving::NotServing,
         ),
         (
-            Err(ProbeError::SchemaTooOld { found: 0 }),
+            Err(ProbeError::from_sqlstate(Some("42P01"))),
             Serving::NotServing,
             Serving::Serving,
+        ),
+        (
+            Err(ProbeError::from_sqlstate(Some("28P01"))),
+            Serving::NotServing,
+            Serving::NotServing,
         ),
     ];
     for (result, overall, db) in cases {
