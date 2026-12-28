@@ -8,6 +8,8 @@ use service_core::secrets::{Key, Secrets};
 fn start(dir: &Path) -> (bool, String) {
     let settings = serde_json::json!({
         "socket": dir.join("iam.sock"),
+        "webauthn_socket": dir.join("webauthn.sock"),
+        "public_url": "http://localhost:4200",
         "access": {
             "db": { "host": "localhost", "database": "flagme", "user": "iam_app" },
             "secrets_file": dir.join("secrets"),

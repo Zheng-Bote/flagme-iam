@@ -1,7 +1,11 @@
-//! Identität und Zugriff. Bisher nur Datenbankzugang und Health (Story 1).
+//! Identität und Zugriff. Konten, Passkeys und Sessions.
 
+pub mod auth;
+pub mod bootstrap;
 pub mod probe;
+pub mod service;
 pub mod settings;
+pub mod token;
 
 use sqlx::migrate::Migrator;
 
@@ -15,7 +19,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 1;
+pub const MIN_SCHEMA_VERSION: i64 = 2;
 
 #[cfg(test)]
 mod tests {
