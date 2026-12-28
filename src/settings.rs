@@ -31,6 +31,9 @@ impl Access {
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub socket: PathBuf,
+    pub webauthn_socket: PathBuf,
+    /// Adresse der Weboberfläche, Grundlage der Einrichtungslinks.
+    pub public_url: String,
     pub access: Access,
 }
 
@@ -38,4 +41,12 @@ pub struct ServiceSettings {
 #[serde(deny_unknown_fields)]
 pub struct MigrateSettings {
     pub access: Access,
+}
+
+/// Zugänge beider Rollen zur Datenbank `flagme_test`, nur für `tests/database.rs`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestSettings {
+    pub app: Access,
+    pub owner: Access,
 }

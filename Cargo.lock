@@ -210,6 +210,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -291,6 +297,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common",
  "ctutils",
 ]
@@ -371,21 +378,26 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flagme-contracts"
-version = "0.1.0"
-source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.1.0#793c92c137d8c759e7feaa1110885c7721aa5deb"
+version = "0.2.0"
+source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.2.0#68f14bb0cf6e8e712b9227909265587cd63e6145"
 dependencies = [
  "prost",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
 name = "flagme-iam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64",
  "flagme-service-core",
+ "getrandom",
  "native-tls",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -394,12 +406,15 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "flagme-service-core"
-version = "0.1.0"
-source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.1.0#5a0e6d3eb5c70f6314184931499b1f4ffc09984a"
+version = "0.2.0"
+source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.2.0#371c80a9b57ce8fa5ef6477e32ca1c1d9302668a"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1536,6 +1551,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1568,7 +1584,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
+ "sqlx-mysql",
  "sqlx-postgres",
+ "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror",
  "tokio",
@@ -1599,6 +1617,7 @@ dependencies = [
  "sqlx-core",
  "thiserror",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1633,6 +1652,7 @@ dependencies = [
  "stringprep",
  "thiserror",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -1658,6 +1678,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

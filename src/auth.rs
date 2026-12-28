@@ -1,0 +1,377 @@
+//! Einrichten, Anmelden und Sessions. Die Prüfung der Passkeys macht webauthn (AD-24).
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
+use service_core::contracts::webauthn::v1::webauthn_service_client::WebauthnServiceClient;
+use service_core::contracts::webauthn::v1::{
+    FinishAuthenticationRequest, FinishRegistrationRequest, StartAuthenticationRequest,
+    StartRegistrationRequest,
+};
+use sqlx::{PgPool, Postgres, Transaction};
+use std::time::Duration;
+use tonic::transport::Channel;
+use uuid::Uuid;
+
+use crate::bootstrap::lock_account;
+use crate::probe::ProbeError;
+use crate::token::{RandomError, Token, hash_received};
+
+const PURGE_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthError {
+    /// Unbekannt, abgelaufen, ersetzt oder benutzt: nach außen nicht unterscheidbar.
+    #[error("Einrichtungslink ungültig")]
+    LinkInvalid,
+    #[error("Vorgang oder Passkey abgewiesen")]
+    Rejected,
+    #[error("keine gültige Session")]
+    Unauthenticated,
+    #[error("Datenbank: {0}")]
+    Database(ProbeError),
+    #[error("webauthn antwortet nicht: {0:?}")]
+    Webauthn(tonic::Code),
+    #[error(transparent)]
+    Random(#[from] RandomError),
+}
+
+impl AuthError {
+    /// Eine Abhängigkeit fehlt gerade; Wiederholen kann helfen (AD-11).
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Database(error) => error.is_outage(),
+            // `Unknown` meldet tonic auch bei einer abgerissenen Verbindung.
+            Self::Webauthn(code) => matches!(
+                code,
+                tonic::Code::Unavailable
+                    | tonic::Code::DeadlineExceeded
+                    | tonic::Code::Cancelled
+                    | tonic::Code::Unknown
+            ),
+            _ => false,
+        }
+    }
+}
+
+impl From<sqlx::Error> for AuthError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+impl From<tonic::Status> for AuthError {
+    fn from(status: tonic::Status) -> Self {
+        match status.code() {
+            tonic::Code::InvalidArgument => Self::Rejected,
+            code => Self::Webauthn(code),
+        }
+    }
+}
+
+pub struct Ceremony {
+    pub id: Uuid,
+    pub options_json: String,
+}
+
+pub struct SignedIn {
+    pub account: Uuid,
+    pub session: Token,
+}
+
+#[derive(Clone)]
+pub struct Auth {
+    pool: PgPool,
+    webauthn: WebauthnServiceClient<Channel>,
+}
+
+/// Nur die Kennung des Passkeys; den Rest prüft webauthn.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CredentialRef {
+    raw_id: String,
+}
+
+fn credential_id(response_json: &str) -> Option<Vec<u8>> {
+    let parsed: CredentialRef = serde_json::from_str(response_json).ok()?;
+    URL_SAFE_NO_PAD.decode(parsed.raw_id).ok()
+}
+
+async fn open_session(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+) -> Result<SignedIn, AuthError> {
+    let session = Token::random()?;
+    sqlx::query("INSERT INTO iam.sessions (account_id, token_hash) VALUES ($1, $2)")
+        .bind(account)
+        .bind(session.hash())
+        .execute(&mut **tx)
+        .await?;
+    Ok(SignedIn { account, session })
+}
+
+impl Auth {
+    #[must_use]
+    pub fn new(pool: PgPool, webauthn: Channel) -> Self {
+        Self {
+            pool,
+            webauthn: WebauthnServiceClient::new(webauthn),
+        }
+    }
+
+    pub async fn start_setup(&self, link_token: &str) -> Result<Ceremony, AuthError> {
+        let hash = hash_received(link_token).ok_or(AuthError::LinkInvalid)?;
+        let (link, account, user_name, display_name): (Uuid, Uuid, String, String) =
+            sqlx::query_as(
+                "SELECT l.id, a.id, a.user_name, a.display_name
+                 FROM iam.setup_links l JOIN iam.accounts a ON a.id = l.account_id
+                 WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.revoked_at IS NULL
+                   AND l.expires_at > now() AND a.status = 'active'",
+            )
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(AuthError::LinkInvalid)?;
+        let exclude_credential_ids =
+            sqlx::query_scalar("SELECT credential_id FROM iam.passkeys WHERE account_id = $1")
+                .bind(account)
+                .fetch_all(&self.pool)
+                .await?;
+        let started = self
+            .webauthn
+            .clone()
+            .start_registration(StartRegistrationRequest {
+                user_id: account.to_string(),
+                user_name,
+                display_name,
+                exclude_credential_ids,
+            })
+            .await?
+            .into_inner();
+
+        let mut tx = self.pool.begin().await?;
+        lock_account(&mut tx, account).await?;
+        // Ein neuer Start ersetzt den vorigen Zwischenstand desselben Links.
+        sqlx::query("DELETE FROM iam.ceremonies WHERE setup_link_id = $1")
+            .bind(link)
+            .execute(&mut *tx)
+            .await?;
+        // Der Link kann inzwischen ersetzt oder benutzt worden sein.
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO iam.ceremonies (setup_link_id, kind, state, expires_at)
+             SELECT id, 'setup', $2, now() + interval '5 minutes' FROM iam.setup_links
+             WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+             RETURNING id",
+        )
+        .bind(link)
+        .bind(started.state)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AuthError::LinkInvalid)?;
+        tx.commit().await?;
+        Ok(Ceremony {
+            id,
+            options_json: started.options_json,
+        })
+    }
+
+    pub async fn finish_setup(
+        &self,
+        ceremony: Uuid,
+        response_json: String,
+    ) -> Result<SignedIn, AuthError> {
+        // Sofort gelöscht und festgeschrieben: Jeder Zwischenstand gilt nur einmal.
+        let (link, state): (Uuid, Vec<u8>) = sqlx::query_as(
+            "DELETE FROM iam.ceremonies WHERE id = $1 AND kind = 'setup' AND expires_at > now()
+             RETURNING setup_link_id, state",
+        )
+        .bind(ceremony)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AuthError::Rejected)?;
+        let passkey = self
+            .webauthn
+            .clone()
+            .finish_registration(FinishRegistrationRequest {
+                state,
+                response_json,
+            })
+            .await?
+            .into_inner();
+
+        let mut tx = self.pool.begin().await?;
+        let account: Uuid =
+            sqlx::query_scalar("SELECT account_id FROM iam.setup_links WHERE id = $1")
+                .bind(link)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(AuthError::Rejected)?;
+        lock_account(&mut tx, account).await?;
+        let used = sqlx::query(
+            "UPDATE iam.setup_links l SET used_at = now() FROM iam.accounts a
+             WHERE l.id = $1 AND l.used_at IS NULL AND l.revoked_at IS NULL
+               AND l.expires_at > now() AND a.id = l.account_id AND a.status = 'active'",
+        )
+        .bind(link)
+        .execute(&mut *tx)
+        .await?;
+        if used.rows_affected() != 1 {
+            return Err(AuthError::Rejected);
+        }
+        let stored = sqlx::query(
+            "INSERT INTO iam.passkeys (account_id, credential_id, credential)
+             VALUES ($1, $2, $3) ON CONFLICT (credential_id) DO NOTHING",
+        )
+        .bind(account)
+        .bind(passkey.credential_id)
+        .bind(passkey.credential)
+        .execute(&mut *tx)
+        .await?;
+        if stored.rows_affected() != 1 {
+            return Err(AuthError::Rejected);
+        }
+        let signed_in = open_session(&mut tx, account).await?;
+        tx.commit().await?;
+        tracing::info!(%account, "Passkey eingerichtet");
+        Ok(signed_in)
+    }
+
+    pub async fn start_login(&self) -> Result<Ceremony, AuthError> {
+        let started = self
+            .webauthn
+            .clone()
+            .start_authentication(StartAuthenticationRequest {})
+            .await?
+            .into_inner();
+        let id = sqlx::query_scalar(
+            "INSERT INTO iam.ceremonies (kind, state, expires_at)
+             VALUES ('login', $1, now() + interval '5 minutes') RETURNING id",
+        )
+        .bind(started.state)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Ceremony {
+            id,
+            options_json: started.options_json,
+        })
+    }
+
+    pub async fn finish_login(
+        &self,
+        ceremony: Uuid,
+        response_json: String,
+    ) -> Result<SignedIn, AuthError> {
+        let state: Vec<u8> = sqlx::query_scalar(
+            "DELETE FROM iam.ceremonies WHERE id = $1 AND kind = 'login' AND expires_at > now()
+             RETURNING state",
+        )
+        .bind(ceremony)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AuthError::Rejected)?;
+        let credential_id = credential_id(&response_json).ok_or(AuthError::Rejected)?;
+
+        let (passkey, account, credential): (Uuid, Uuid, Vec<u8>) = sqlx::query_as(
+            "SELECT p.id, a.id, p.credential
+             FROM iam.passkeys p JOIN iam.accounts a ON a.id = p.account_id
+             WHERE p.credential_id = $1 AND a.status = 'active'",
+        )
+        .bind(credential_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AuthError::Rejected)?;
+        let verified = self
+            .webauthn
+            .clone()
+            .finish_authentication(FinishAuthenticationRequest {
+                state,
+                response_json,
+                credential: credential.clone(),
+                user_id: account.to_string(),
+            })
+            .await?
+            .into_inner();
+        let mut tx = self.pool.begin().await?;
+        // Nur wenn der geprüfte Stand noch gilt: Sonst hat eine gleichzeitige Anmeldung
+        // den Zähler schon erhöht, oder das Konto ist inzwischen gesperrt. Während des
+        // Aufrufs an webauthn bleibt so keine Datenbankverbindung belegt.
+        let updated = sqlx::query(
+            "UPDATE iam.passkeys p SET credential = $2, last_used_at = now()
+             FROM iam.accounts a
+             WHERE p.id = $1 AND p.credential = $3
+               AND a.id = p.account_id AND a.status = 'active'",
+        )
+        .bind(passkey)
+        .bind(verified.credential)
+        .bind(credential)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AuthError::Rejected);
+        }
+        let signed_in = open_session(&mut tx, account).await?;
+        tx.commit().await?;
+        tracing::info!(%account, "angemeldet");
+        Ok(signed_in)
+    }
+
+    pub async fn resolve_session(&self, token: &str) -> Result<Uuid, AuthError> {
+        let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
+        let (session, account, stale): (Uuid, Uuid, bool) = sqlx::query_as(
+            "SELECT s.id, a.id, s.last_used_at < now() - interval '5 minutes'
+             FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
+             WHERE s.token_hash = $1 AND a.status = 'active'
+               AND s.last_used_at > now() - interval '7 days'
+               AND s.created_at > now() - interval '30 days'",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AuthError::Unauthenticated)?;
+        // Nicht bei jedem Request schreiben; fünf Minuten sind gegen sieben Tage belanglos.
+        if stale {
+            sqlx::query("UPDATE iam.sessions SET last_used_at = now() WHERE id = $1")
+                .bind(session)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(account)
+    }
+
+    /// Löscht Abgelaufenes. Gültig ist es schon vorher nicht mehr, das prüft jede Abfrage selbst.
+    pub async fn purge(&self) -> Result<(), AuthError> {
+        sqlx::query("DELETE FROM iam.ceremonies WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM iam.sessions
+             WHERE last_used_at <= now() - interval '7 days'
+                OR created_at <= now() - interval '30 days'",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Der einzige Ort, der mehrere Zeilen auf einmal löscht; so blockieren sich
+    /// gleichzeitige Anmeldungen nicht gegenseitig. Läuft, bis der Service endet.
+    pub async fn run_purge(&self) {
+        loop {
+            tokio::time::sleep(PURGE_INTERVAL).await;
+            if let Err(error) = self.purge().await {
+                tracing::warn!(%error, "Aufräumen fehlgeschlagen");
+            }
+        }
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), AuthError> {
+        if let Some(hash) = hash_received(token) {
+            sqlx::query("DELETE FROM iam.sessions WHERE token_hash = $1")
+                .bind(hash)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+}
