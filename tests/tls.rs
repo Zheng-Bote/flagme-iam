@@ -24,7 +24,7 @@ struct Certs {
 }
 
 impl Certs {
-    fn new(host: &str) -> Self {
+    fn new(san: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
             let output = Command::new("openssl")
@@ -40,7 +40,9 @@ impl Certs {
         };
         std::fs::write(
             dir.path().join("server.ext"),
-            format!("subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n"),
+            format!(
+                "subjectAltName={san}\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n"
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -131,8 +133,12 @@ fn server(tls: Option<TlsAcceptor>) -> (u16, JoinHandle<(Vec<u8>, bool)>) {
 }
 
 async fn probe(port: u16, ca: Option<&Path>) -> ProbeError {
+    probe_host("localhost", port, ca).await
+}
+
+async fn probe_host(host: &str, port: u16, ca: Option<&Path>) -> ProbeError {
     let settings = DbSettings {
-        host: "localhost".into(),
+        host: host.into(),
         port,
         database: "flagme".into(),
         user: "iam_app".into(),
@@ -153,7 +159,7 @@ async fn server_without_tls_gets_no_plaintext() {
 
 #[tokio::test]
 async fn untrusted_certificate_is_rejected() {
-    let certs = Certs::new("localhost");
+    let certs = Certs::new("DNS:localhost");
     let (port, task) = server(Some(certs.acceptor()));
     assert_eq!(probe(port, None).await, ProbeError::Tls);
     assert!(!task.join().unwrap().1);
@@ -161,7 +167,7 @@ async fn untrusted_certificate_is_rejected() {
 
 #[tokio::test]
 async fn certificate_for_another_host_is_rejected() {
-    let certs = Certs::new("other.test");
+    let certs = Certs::new("DNS:other.test");
     let (port, task) = server(Some(certs.acceptor()));
     assert_eq!(probe(port, Some(&certs.ca())).await, ProbeError::Tls);
     assert!(!task.join().unwrap().1);
@@ -169,7 +175,7 @@ async fn certificate_for_another_host_is_rejected() {
 
 #[tokio::test]
 async fn matching_certificate_is_accepted() {
-    let certs = Certs::new("localhost");
+    let certs = Certs::new("DNS:localhost");
     let (port, task) = server(Some(certs.acceptor()));
     // Der Ersatz kann nur TLS; danach bricht die Verbindung ab.
     assert_ne!(probe(port, Some(&certs.ca())).await, ProbeError::Tls);
@@ -244,5 +250,16 @@ fn log_messages_name_no_credentials() {
             !text.contains("geheim") && !text.contains("iam_app"),
             "{text}"
         );
+    }
+}
+
+#[tokio::test]
+async fn ip_address_must_be_in_the_certificate() {
+    for (san, accepted) in [("IP:127.0.0.1", true), ("IP:127.0.0.2", false)] {
+        let certs = Certs::new(san);
+        let (port, task) = server(Some(certs.acceptor()));
+        let error = probe_host("127.0.0.1", port, Some(&certs.ca())).await;
+        assert_eq!(error != ProbeError::Tls, accepted, "{san}: {error}");
+        assert_eq!(task.join().unwrap().1, accepted, "{san}");
     }
 }
