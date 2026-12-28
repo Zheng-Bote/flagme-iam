@@ -20,15 +20,26 @@ impl From<AuthError> for Status {
             AuthError::LinkInvalid => Self::not_found("Einrichtungslink ungültig"),
             AuthError::Rejected => Self::invalid_argument("abgewiesen"),
             AuthError::Unauthenticated => Self::unauthenticated("keine gültige Session"),
-            AuthError::Database(_) | AuthError::Webauthn(_) => {
+            AuthError::Database(_) | AuthError::Webauthn(_) if error.is_outage() => {
                 tracing::error!(%error, "Abhängigkeit nicht verfügbar");
                 Self::unavailable("nicht verfügbar")
             }
-            AuthError::Random(_) => {
+            AuthError::Database(_) | AuthError::Webauthn(_) | AuthError::Random(_) => {
                 tracing::error!(%error, "interner Fehler");
                 Self::internal("interner Fehler")
             }
         }
+    }
+}
+
+fn principal(account: Uuid) -> Principal {
+    Principal {
+        // Gruppen und Berechtigungen folgen mit Story 6.
+        kind: Some(Kind::User(UserPrincipal {
+            user_id: account.to_string(),
+            group_ids: vec![],
+            permissions: vec![],
+        })),
     }
 }
 
@@ -57,6 +68,7 @@ impl AuthService for AuthApi {
         let id = ceremony_id(&request.ceremony_id)?;
         let signed_in = self.0.finish_setup(id, request.response_json).await?;
         Ok(Response::new(FinishSetupResponse {
+            principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
         }))
     }
@@ -80,6 +92,7 @@ impl AuthService for AuthApi {
         let id = ceremony_id(&request.ceremony_id)?;
         let signed_in = self.0.finish_login(id, request.response_json).await?;
         Ok(Response::new(FinishLoginResponse {
+            principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
         }))
     }
@@ -93,14 +106,7 @@ impl AuthService for AuthApi {
             .resolve_session(&request.into_inner().session_token)
             .await?;
         Ok(Response::new(ResolveSessionResponse {
-            principal: Some(Principal {
-                // Gruppen und Berechtigungen folgen mit Story 6.
-                kind: Some(Kind::User(UserPrincipal {
-                    user_id: account.to_string(),
-                    group_ids: vec![],
-                    permissions: vec![],
-                })),
-            }),
+            principal: Some(principal(account)),
         }))
     }
 
@@ -110,5 +116,29 @@ impl AuthService for AuthApi {
     ) -> Result<Response<LogoutResponse>, Status> {
         self.0.logout(&request.into_inner().session_token).await?;
         Ok(Response::new(LogoutResponse {}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::ProbeError;
+    use tonic::Code;
+
+    #[test]
+    fn only_outages_are_retryable() {
+        let database = |code: &str| AuthError::Database(ProbeError::from_sqlstate(Some(code)));
+        for (error, expected) in [
+            (AuthError::Database(ProbeError::Timeout), Code::Unavailable),
+            (database("57P01"), Code::Unavailable),
+            (AuthError::Webauthn(Code::Unavailable), Code::Unavailable),
+            (AuthError::Webauthn(Code::Cancelled), Code::Unavailable),
+            // Fehlende Rechte, fehlende Tabelle, Defekt in webauthn.
+            (database("42501"), Code::Internal),
+            (database("42P01"), Code::Internal),
+            (AuthError::Webauthn(Code::Internal), Code::Internal),
+        ] {
+            assert_eq!(Status::from(error).code(), expected);
+        }
     }
 }

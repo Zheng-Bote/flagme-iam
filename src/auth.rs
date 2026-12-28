@@ -36,6 +36,25 @@ pub enum AuthError {
     Random(#[from] RandomError),
 }
 
+impl AuthError {
+    /// Eine Abhängigkeit fehlt gerade; Wiederholen kann helfen (AD-11).
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Database(error) => error.is_outage(),
+            // `Unknown` meldet tonic auch bei einer abgerissenen Verbindung.
+            Self::Webauthn(code) => matches!(
+                code,
+                tonic::Code::Unavailable
+                    | tonic::Code::DeadlineExceeded
+                    | tonic::Code::Cancelled
+                    | tonic::Code::Unknown
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<sqlx::Error> for AuthError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error.into())
@@ -253,15 +272,13 @@ impl Auth {
         .ok_or(AuthError::Rejected)?;
         let credential_id = credential_id(&response_json).ok_or(AuthError::Rejected)?;
 
-        let mut tx = self.pool.begin().await?;
-        // Die Zeile bleibt gesperrt, bis der neue Zähler gespeichert ist.
         let (passkey, account, credential): (Uuid, Uuid, Vec<u8>) = sqlx::query_as(
             "SELECT p.id, a.id, p.credential
              FROM iam.passkeys p JOIN iam.accounts a ON a.id = p.account_id
-             WHERE p.credential_id = $1 AND a.status = 'active' FOR UPDATE OF p",
+             WHERE p.credential_id = $1 AND a.status = 'active'",
         )
         .bind(credential_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.pool)
         .await?
         .ok_or(AuthError::Rejected)?;
         let verified = self
@@ -270,16 +287,29 @@ impl Auth {
             .finish_authentication(FinishAuthenticationRequest {
                 state,
                 response_json,
-                credential,
+                credential: credential.clone(),
                 user_id: account.to_string(),
             })
             .await?
             .into_inner();
-        sqlx::query("UPDATE iam.passkeys SET credential = $2, last_used_at = now() WHERE id = $1")
-            .bind(passkey)
-            .bind(verified.credential)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.pool.begin().await?;
+        // Nur wenn der geprüfte Stand noch gilt: Sonst hat eine gleichzeitige Anmeldung
+        // den Zähler schon erhöht, oder das Konto ist inzwischen gesperrt. Während des
+        // Aufrufs an webauthn bleibt so keine Datenbankverbindung belegt.
+        let updated = sqlx::query(
+            "UPDATE iam.passkeys p SET credential = $2, last_used_at = now()
+             FROM iam.accounts a
+             WHERE p.id = $1 AND p.credential = $3
+               AND a.id = p.account_id AND a.status = 'active'",
+        )
+        .bind(passkey)
+        .bind(verified.credential)
+        .bind(credential)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AuthError::Rejected);
+        }
         let signed_in = open_session(&mut tx, account).await?;
         tx.commit().await?;
         tracing::info!(%account, "angemeldet");

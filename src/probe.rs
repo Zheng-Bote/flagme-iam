@@ -41,6 +41,21 @@ impl ProbeError {
     }
 }
 
+impl ProbeError {
+    /// Vorübergehend: Ein späterer Versuch kann gelingen. Alles andere ist ein Defekt.
+    #[must_use]
+    pub fn is_outage(&self) -> bool {
+        match self {
+            Self::Timeout | Self::Tls | Self::Network(_) => true,
+            // Verbindung, Konflikt, Ressourcen, Eingriff des Betreibers.
+            Self::Database(code) => ["08", "40", "53", "57"]
+                .iter()
+                .any(|class| code.starts_with(class)),
+            Self::SchemaTooOld { .. } | Self::Other => false,
+        }
+    }
+}
+
 impl From<sqlx::Error> for ProbeError {
     fn from(error: sqlx::Error) -> Self {
         match error {

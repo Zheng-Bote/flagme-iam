@@ -38,9 +38,8 @@ CREATE TABLE iam.passkeys (
 );
 CREATE INDEX passkeys_account_id_idx ON iam.passkeys (account_id);
 
--- Zufällige statt zeitlich sortierter id, weil der Browser sie kennt.
 CREATE TABLE iam.ceremonies (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
     -- Gesetzt bei der Einrichtung; bei der Anmeldung ist das Konto noch unbekannt.
     setup_link_id uuid UNIQUE REFERENCES iam.setup_links ON DELETE CASCADE,
     kind text NOT NULL CHECK (kind IN ('setup', 'login')),

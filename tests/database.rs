@@ -389,6 +389,19 @@ async fn login_stores_the_counter_and_rejects_replays() {
     );
 }
 
+/// Zwei Vorgänge, dieselbe Zählerstellung: Nur einer darf gewinnen.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn parallel_logins_cannot_reuse_a_counter() {
+    let mut w = world().await;
+    w.set_up().await;
+    for counter in 2..12 {
+        let (a, b) = tokio::join!(w.log_in(1, counter), w.log_in(1, counter));
+        assert_eq!(u8::from(a.is_ok()) + u8::from(b.is_ok()), 1);
+    }
+    assert_eq!(w.count("SELECT count(*) FROM iam.sessions").await, 11);
+}
+
 #[tokio::test]
 #[ignore = "braucht flagme_test"]
 async fn setup_and_login_ceremonies_do_not_mix() {
