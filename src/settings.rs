@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use service_core::db::{DbSettings, connect_options};
 use service_core::secrets::{Key, SecretError, Secrets};
+use service_core::server::DefaultTimeout;
 use sqlx::postgres::PgConnectOptions;
 
 const SERVICE: &str = "iam";
@@ -34,6 +35,7 @@ pub struct ServiceSettings {
     pub webauthn_socket: PathBuf,
     /// Adresse der Weboberfläche, Grundlage der Einrichtungslinks.
     pub public_url: String,
+    pub default_timeout_ms: Option<DefaultTimeout>,
     pub access: Access,
 }
 

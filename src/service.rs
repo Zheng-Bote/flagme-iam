@@ -1,13 +1,14 @@
 //! gRPC-Schicht: übersetzt nur zwischen Vertrag und [`Auth`].
 
-use service_core::contracts::common::v1::{Principal, UserPrincipal, principal::Kind};
+use service_core::contracts::common::v1::{ErrorReason, Principal, UserPrincipal, principal::Kind};
 use service_core::contracts::iam::v1::auth_service_server::AuthService;
 use service_core::contracts::iam::v1::{
     FinishLoginRequest, FinishLoginResponse, FinishSetupRequest, FinishSetupResponse,
     LogoutRequest, LogoutResponse, ResolveSessionRequest, ResolveSessionResponse,
     StartLoginRequest, StartLoginResponse, StartSetupRequest, StartSetupResponse,
 };
-use tonic::{Request, Response, Status};
+use service_core::rejection;
+use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
 use crate::auth::{Auth, AuthError};
@@ -17,9 +18,22 @@ pub struct AuthApi(pub Auth);
 impl From<AuthError> for Status {
     fn from(error: AuthError) -> Self {
         match error {
-            AuthError::LinkInvalid => Self::not_found("Einrichtungslink ungültig"),
+            AuthError::LinkInvalid => rejection::status(
+                Code::NotFound,
+                ErrorReason::SetupLinkInvalid,
+                "Einrichtungslink ungültig",
+            ),
+            // Ohne Grund: Beim Beginnen gibt es nichts, was der Nutzer falsch machen kann.
             AuthError::Rejected => Self::invalid_argument("abgewiesen"),
-            AuthError::Unauthenticated => Self::unauthenticated("keine gültige Session"),
+            AuthError::Unauthenticated => rejection::status(
+                Code::Unauthenticated,
+                ErrorReason::SessionInvalid,
+                "keine gültige Session",
+            ),
+            AuthError::Deadline => {
+                tracing::error!("Zeit abgelaufen");
+                Self::deadline_exceeded("Zeit abgelaufen")
+            }
             AuthError::Database(_) | AuthError::Webauthn(_) if error.is_outage() => {
                 tracing::error!(%error, "Abhängigkeit nicht verfügbar");
                 Self::unavailable("nicht verfügbar")
@@ -29,6 +43,14 @@ impl From<AuthError> for Status {
                 Self::internal("interner Fehler")
             }
         }
+    }
+}
+
+/// Abweisung beim Abschließen, mit dem Grund dieses Schritts.
+fn finishing(reason: ErrorReason) -> impl Fn(AuthError) -> Status {
+    move |error| match error {
+        AuthError::Rejected => rejection::status(Code::InvalidArgument, reason, "abgewiesen"),
+        error => error.into(),
     }
 }
 
@@ -65,8 +87,13 @@ impl AuthService for AuthApi {
         request: Request<FinishSetupRequest>,
     ) -> Result<Response<FinishSetupResponse>, Status> {
         let request = request.into_inner();
-        let id = ceremony_id(&request.ceremony_id)?;
-        let signed_in = self.0.finish_setup(id, request.response_json).await?;
+        let rejected = finishing(ErrorReason::SetupRejected);
+        let id = ceremony_id(&request.ceremony_id).map_err(&rejected)?;
+        let signed_in = self
+            .0
+            .finish_setup(id, request.response_json)
+            .await
+            .map_err(&rejected)?;
         Ok(Response::new(FinishSetupResponse {
             principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
@@ -89,8 +116,13 @@ impl AuthService for AuthApi {
         request: Request<FinishLoginRequest>,
     ) -> Result<Response<FinishLoginResponse>, Status> {
         let request = request.into_inner();
-        let id = ceremony_id(&request.ceremony_id)?;
-        let signed_in = self.0.finish_login(id, request.response_json).await?;
+        let rejected = finishing(ErrorReason::LoginRejected);
+        let id = ceremony_id(&request.ceremony_id).map_err(&rejected)?;
+        let signed_in = self
+            .0
+            .finish_login(id, request.response_json)
+            .await
+            .map_err(&rejected)?;
         Ok(Response::new(FinishLoginResponse {
             principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
@@ -123,22 +155,68 @@ impl AuthService for AuthApi {
 mod tests {
     use super::*;
     use crate::probe::ProbeError;
-    use tonic::Code;
 
     #[test]
     fn only_outages_are_retryable() {
-        let database = |code: &str| AuthError::Database(ProbeError::from_sqlstate(Some(code)));
+        let database = |code: &str| AuthError::from(ProbeError::from_sqlstate(Some(code)));
         for (error, expected) in [
-            (AuthError::Database(ProbeError::Timeout), Code::Unavailable),
+            (AuthError::from(ProbeError::Timeout), Code::Unavailable),
             (database("57P01"), Code::Unavailable),
-            (AuthError::Webauthn(Code::Unavailable), Code::Unavailable),
-            (AuthError::Webauthn(Code::Cancelled), Code::Unavailable),
-            // Fehlende Rechte, fehlende Tabelle, Defekt in webauthn.
+            (webauthn(Code::Unavailable), Code::Unavailable),
+            (webauthn(Code::Cancelled), Code::Unavailable),
+            // Fehlende Rechte, fehlende Tabelle, Defekt oder Verbot in webauthn.
             (database("42501"), Code::Internal),
             (database("42P01"), Code::Internal),
-            (AuthError::Webauthn(Code::Internal), Code::Internal),
+            (webauthn(Code::Internal), Code::Internal),
+            (webauthn(Code::PermissionDenied), Code::Internal),
         ] {
             assert_eq!(Status::from(error).code(), expected);
+        }
+    }
+
+    fn webauthn(code: Code) -> AuthError {
+        Status::new(code, "x").into()
+    }
+
+    #[test]
+    fn expired_time_stays_a_deadline() {
+        // 57014: `statement_timeout` hat die Abfrage abgebrochen.
+        let database = AuthError::from(ProbeError::from_sqlstate(Some("57014")));
+        for error in [database, webauthn(Code::DeadlineExceeded)] {
+            assert_eq!(Status::from(error).code(), Code::DeadlineExceeded);
+        }
+    }
+
+    #[test]
+    fn rejections_name_their_reason() {
+        let rejected = |reason| finishing(reason)(AuthError::Rejected);
+        for (status, code, reason) in [
+            (
+                AuthError::LinkInvalid.into(),
+                Code::NotFound,
+                Some(ErrorReason::SetupLinkInvalid),
+            ),
+            (
+                AuthError::Unauthenticated.into(),
+                Code::Unauthenticated,
+                Some(ErrorReason::SessionInvalid),
+            ),
+            (
+                rejected(ErrorReason::SetupRejected),
+                Code::InvalidArgument,
+                Some(ErrorReason::SetupRejected),
+            ),
+            (
+                rejected(ErrorReason::LoginRejected),
+                Code::InvalidArgument,
+                Some(ErrorReason::LoginRejected),
+            ),
+            // Ausfall und abgewiesener Beginn sind keine fachlichen Ablehnungen.
+            (webauthn(Code::Unavailable).into(), Code::Unavailable, None),
+            (AuthError::Rejected.into(), Code::InvalidArgument, None),
+        ] {
+            assert_eq!(status.code(), code);
+            assert_eq!(rejection::reason(&status), reason);
         }
     }
 }
