@@ -5,13 +5,16 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use flagme_iam::auth::{Auth, AuthError, Ceremony, SignedIn};
 use flagme_iam::bootstrap::{self, Bootstrap, BootstrapError};
+use flagme_iam::probe::ProbeError;
 use flagme_iam::settings::{Access, TestSettings};
 use flagme_iam::{migrator, probe};
+use service_core::client::channel;
 use service_core::contracts::webauthn::v1::webauthn_service_server::{
     WebauthnService, WebauthnServiceServer,
 };
@@ -20,8 +23,7 @@ use service_core::contracts::webauthn::v1::{
     FinishRegistrationResponse, StartAuthenticationRequest, StartAuthenticationResponse,
     StartRegistrationRequest, StartRegistrationResponse,
 };
-use service_core::health::uds_channel;
-use service_core::settings;
+use service_core::{context, db, settings};
 use sqlx::{Connection as _, Executor as _, PgConnection, PgPool};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -163,7 +165,7 @@ async fn world() -> World {
     });
     World {
         owner,
-        auth: Auth::new(app.clone(), uds_channel(socket)),
+        auth: Auth::new(app.clone(), channel(socket, "iam")),
         app,
         webauthn,
         _dir: dir,
@@ -526,4 +528,64 @@ async fn the_service_role_cannot_change_accounts_or_schema() {
         let code = error.as_database_error().and_then(|e| e.code());
         assert_eq!(code.as_deref(), Some("42501"), "{sql}");
     }
+}
+
+/// Eine gesperrte Tabelle: Die Abfrage endet mit der Zeit des Aufrufs, nicht später.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn queries_end_with_the_call() {
+    let mut w = world().await;
+    w.sql("BEGIN").await;
+    w.sql("LOCK TABLE iam.sessions").await;
+    let token = B64.encode([7; 32]);
+    let auth = w.auth.clone();
+    let resolve = || context::limit(Duration::from_secs(1), auth.resolve_session(&token));
+    let started = Instant::now();
+    assert_error!(resolve().await, AuthError::Deadline);
+    // Hier bricht niemand von außen ab: Es war `statement_timeout`.
+    let elapsed = started.elapsed();
+    assert!(elapsed > Duration::from_millis(500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    w.sql("ROLLBACK").await;
+
+    // Die Grenze gilt nur in ihrer Transaktion und bleibt nicht an der Verbindung.
+    assert_error!(resolve().await, AuthError::Unauthenticated);
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&w.app)
+        .await
+        .unwrap();
+    assert_eq!(timeout, "0");
+}
+
+/// Jede Anweisung bleibt im Limit, erst zusammen überschreiten sie es.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn several_statements_together_end_with_the_call() {
+    let mut w = world().await;
+    let app = w.app.clone();
+    let started = Instant::now();
+    let failed = context::limit(Duration::from_secs(1), async {
+        let mut tx = db::begin(&app).await.unwrap();
+        let mut done = 0;
+        loop {
+            let slept = sqlx::query("SELECT pg_advisory_xact_lock(7), pg_sleep(0.4)")
+                .execute(&mut *tx)
+                .await;
+            match slept {
+                Ok(_) => done += 1,
+                // Die Transaktion fällt erst hier; beendet hat sie schon PostgreSQL.
+                Err(error) => break (done, ProbeError::from(error)),
+            }
+            assert!(done < 10, "ohne Grenze");
+        }
+    })
+    .await;
+    assert_eq!(failed, (2, ProbeError::Deadline));
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+    // Sperre und Verbindung sind wieder frei.
+    let free = "SELECT pg_try_advisory_lock(7)::int::bigint";
+    assert_eq!(w.count(free).await, 1);
+    assert!(probe::check(&w.app).await.is_ok());
 }

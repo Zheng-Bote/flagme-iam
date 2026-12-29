@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
+use service_core::context;
 use service_core::contracts::health::{DB, OVERALL};
+use service_core::db::{self, BeginError};
 use service_core::health::{HealthReporter, Serving};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -13,12 +15,18 @@ const INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// SQLSTATE `undefined_table`: Es lief noch keine Migration.
 const UNDEFINED_TABLE: &str = "42P01";
+/// SQLSTATE `query_canceled`: `statement_timeout` ist abgelaufen.
+const QUERY_CANCELED: &str = "57014";
+/// SQLSTATE `transaction_timeout`: Mehrere Anweisungen dauerten zusammen zu lange.
+const TRANSACTION_TIMEOUT: &str = "25P04";
 
 /// Ursache ohne Host, Rolle oder Text des Servers, damit sie ins Log darf.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeError {
     #[error("Zeitüberschreitung oder Server nicht erreichbar")]
     Timeout,
+    #[error("Zeit des Aufrufs abgelaufen")]
+    Deadline,
     #[error("TLS nicht möglich oder Zertifikat ungültig")]
     Tls,
     #[error("Netzwerkfehler {0:?}")]
@@ -36,6 +44,7 @@ impl ProbeError {
     pub fn from_sqlstate(code: Option<&str>) -> Self {
         match code {
             Some(UNDEFINED_TABLE) => Self::SchemaTooOld { found: 0 },
+            Some(QUERY_CANCELED | TRANSACTION_TIMEOUT) => Self::Deadline,
             code => Self::Database(code.unwrap_or("?").to_owned()),
         }
     }
@@ -46,7 +55,7 @@ impl ProbeError {
     #[must_use]
     pub fn is_outage(&self) -> bool {
         match self {
-            Self::Timeout | Self::Tls | Self::Network(_) => true,
+            Self::Timeout | Self::Deadline | Self::Tls | Self::Network(_) => true,
             // Verbindung, Konflikt, Ressourcen, Eingriff des Betreibers.
             Self::Database(code) => ["08", "40", "53", "57"]
                 .iter()
@@ -64,6 +73,15 @@ impl From<sqlx::Error> for ProbeError {
             sqlx::Error::Io(e) => Self::Network(e.kind()),
             sqlx::Error::Database(e) => Self::from_sqlstate(e.code().as_deref()),
             _ => Self::Other,
+        }
+    }
+}
+
+impl From<BeginError> for ProbeError {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::Deadline => Self::Deadline,
+            BeginError::Sql(error) => error.into(),
         }
     }
 }
@@ -88,13 +106,25 @@ pub fn pool(options: PgConnectOptions) -> PgPool {
         .connect_lazy_with(options)
 }
 
-pub async fn check(pool: &PgPool) -> Result<(), ProbeError> {
-    let query = sqlx::query_scalar::<_, i64>(
+async fn schema_version(pool: &PgPool) -> Result<i64, ProbeError> {
+    let mut tx = db::begin(pool).await?;
+    let version = sqlx::query_scalar(
         "SELECT coalesce(max(version), 0) FROM iam._sqlx_migrations WHERE success",
-    );
-    let found = tokio::time::timeout(TIMEOUT, query.fetch_one(pool))
-        .await
-        .map_err(|_| ProbeError::Timeout)??;
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(version)
+}
+
+pub async fn check(pool: &PgPool) -> Result<(), ProbeError> {
+    let version = context::limit(TIMEOUT, schema_version(pool));
+    let found = match tokio::time::timeout(TIMEOUT, version).await {
+        Ok(Ok(found)) => found,
+        // Egal, welche Uhr zuerst abläuft: Fürs Log ist es dieselbe Ursache.
+        Err(_) | Ok(Err(ProbeError::Deadline)) => return Err(ProbeError::Timeout),
+        Ok(Err(error)) => return Err(error),
+    };
     if found < MIN_SCHEMA_VERSION {
         return Err(ProbeError::SchemaTooOld { found });
     }

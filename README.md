@@ -10,4 +10,6 @@ Identität und Zugriff. Konten, Passkeys, Einrichtungslinks und Sessions; die Pr
 
 `tests/database.rs` prüft alle Abläufe gegen die Datenbank `flagme_test` und läuft nur über `deploy/dev/flagme test-db` im Haupt-Repo.
 
+Jede Abfrage des Service läuft in einer Transaktion aus `service_core::db::begin`; `statement_timeout` und `transaction_timeout` begrenzen sie auf die Restzeit des Aufrufs. `default_timeout_ms` in den Einstellungen begrenzt Aufrufe ohne `grpc-timeout` (Vorgabe 5000).
+
 Jede Migration vergibt die Rechte von `iam_app` auf ihre Tabellen ausdrücklich selbst. Einrichten und Starten: `deploy/` im Haupt-Repo.

@@ -3,14 +3,16 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
+use service_core::client::Channel;
+use service_core::context;
 use service_core::contracts::webauthn::v1::webauthn_service_client::WebauthnServiceClient;
 use service_core::contracts::webauthn::v1::{
     FinishAuthenticationRequest, FinishRegistrationRequest, StartAuthenticationRequest,
     StartRegistrationRequest,
 };
+use service_core::db::{self, BeginError};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
-use tonic::transport::Channel;
 use uuid::Uuid;
 
 use crate::bootstrap::lock_account;
@@ -18,6 +20,8 @@ use crate::probe::ProbeError;
 use crate::token::{RandomError, Token, hash_received};
 
 const PURGE_INTERVAL: Duration = Duration::from_secs(60);
+/// Nach langem Stillstand kann viel zu löschen sein.
+const PURGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -28,6 +32,8 @@ pub enum AuthError {
     Rejected,
     #[error("keine gültige Session")]
     Unauthenticated,
+    #[error("Zeit des Aufrufs abgelaufen")]
+    Deadline,
     #[error("Datenbank: {0}")]
     Database(ProbeError),
     #[error("webauthn antwortet nicht: {0:?}")]
@@ -41,23 +47,36 @@ impl AuthError {
     #[must_use]
     pub fn is_outage(&self) -> bool {
         match self {
+            Self::Deadline => true,
             Self::Database(error) => error.is_outage(),
             // `Unknown` meldet tonic auch bei einer abgerissenen Verbindung.
             Self::Webauthn(code) => matches!(
                 code,
-                tonic::Code::Unavailable
-                    | tonic::Code::DeadlineExceeded
-                    | tonic::Code::Cancelled
-                    | tonic::Code::Unknown
+                tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
             ),
             _ => false,
         }
     }
 }
 
+impl From<ProbeError> for AuthError {
+    fn from(error: ProbeError) -> Self {
+        match error {
+            ProbeError::Deadline => Self::Deadline,
+            error => Self::Database(error),
+        }
+    }
+}
+
 impl From<sqlx::Error> for AuthError {
     fn from(error: sqlx::Error) -> Self {
-        Self::Database(error.into())
+        ProbeError::from(error).into()
+    }
+}
+
+impl From<BeginError> for AuthError {
+    fn from(error: BeginError) -> Self {
+        ProbeError::from(error).into()
     }
 }
 
@@ -65,6 +84,7 @@ impl From<tonic::Status> for AuthError {
     fn from(status: tonic::Status) -> Self {
         match status.code() {
             tonic::Code::InvalidArgument => Self::Rejected,
+            tonic::Code::DeadlineExceeded => Self::Deadline,
             code => Self::Webauthn(code),
         }
     }
@@ -122,6 +142,7 @@ impl Auth {
 
     pub async fn start_setup(&self, link_token: &str) -> Result<Ceremony, AuthError> {
         let hash = hash_received(link_token).ok_or(AuthError::LinkInvalid)?;
+        let mut tx = db::begin(&self.pool).await?;
         let (link, account, user_name, display_name): (Uuid, Uuid, String, String) =
             sqlx::query_as(
                 "SELECT l.id, a.id, a.user_name, a.display_name
@@ -130,14 +151,15 @@ impl Auth {
                    AND l.expires_at > now() AND a.status = 'active'",
             )
             .bind(hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or(AuthError::LinkInvalid)?;
         let exclude_credential_ids =
             sqlx::query_scalar("SELECT credential_id FROM iam.passkeys WHERE account_id = $1")
                 .bind(account)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await?;
+        tx.commit().await?;
         let started = self
             .webauthn
             .clone()
@@ -150,7 +172,7 @@ impl Auth {
             .await?
             .into_inner();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = db::begin(&self.pool).await?;
         lock_account(&mut tx, account).await?;
         // Ein neuer Start ersetzt den vorigen Zwischenstand desselben Links.
         sqlx::query("DELETE FROM iam.ceremonies WHERE setup_link_id = $1")
@@ -182,14 +204,16 @@ impl Auth {
         response_json: String,
     ) -> Result<SignedIn, AuthError> {
         // Sofort gelöscht und festgeschrieben: Jeder Zwischenstand gilt nur einmal.
+        let mut tx = db::begin(&self.pool).await?;
         let (link, state): (Uuid, Vec<u8>) = sqlx::query_as(
             "DELETE FROM iam.ceremonies WHERE id = $1 AND kind = 'setup' AND expires_at > now()
              RETURNING setup_link_id, state",
         )
         .bind(ceremony)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(AuthError::Rejected)?;
+        tx.commit().await?;
         let passkey = self
             .webauthn
             .clone()
@@ -200,7 +224,7 @@ impl Auth {
             .await?
             .into_inner();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = db::begin(&self.pool).await?;
         let account: Uuid =
             sqlx::query_scalar("SELECT account_id FROM iam.setup_links WHERE id = $1")
                 .bind(link)
@@ -244,13 +268,15 @@ impl Auth {
             .start_authentication(StartAuthenticationRequest {})
             .await?
             .into_inner();
+        let mut tx = db::begin(&self.pool).await?;
         let id = sqlx::query_scalar(
             "INSERT INTO iam.ceremonies (kind, state, expires_at)
              VALUES ('login', $1, now() + interval '5 minutes') RETURNING id",
         )
         .bind(started.state)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(Ceremony {
             id,
             options_json: started.options_json,
@@ -262,25 +288,30 @@ impl Auth {
         ceremony: Uuid,
         response_json: String,
     ) -> Result<SignedIn, AuthError> {
+        let mut tx = db::begin(&self.pool).await?;
         let state: Vec<u8> = sqlx::query_scalar(
             "DELETE FROM iam.ceremonies WHERE id = $1 AND kind = 'login' AND expires_at > now()
              RETURNING state",
         )
         .bind(ceremony)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(AuthError::Rejected)?;
+        // Schon hier festgeschrieben: Auch eine abgewiesene Antwort verbraucht den Vorgang.
+        tx.commit().await?;
         let credential_id = credential_id(&response_json).ok_or(AuthError::Rejected)?;
 
+        let mut tx = db::begin(&self.pool).await?;
         let (passkey, account, credential): (Uuid, Uuid, Vec<u8>) = sqlx::query_as(
             "SELECT p.id, a.id, p.credential
              FROM iam.passkeys p JOIN iam.accounts a ON a.id = p.account_id
              WHERE p.credential_id = $1 AND a.status = 'active'",
         )
         .bind(credential_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(AuthError::Rejected)?;
+        tx.commit().await?;
         let verified = self
             .webauthn
             .clone()
@@ -292,7 +323,7 @@ impl Auth {
             })
             .await?
             .into_inner();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = db::begin(&self.pool).await?;
         // Nur wenn der geprüfte Stand noch gilt: Sonst hat eine gleichzeitige Anmeldung
         // den Zähler schon erhöht, oder das Konto ist inzwischen gesperrt. Während des
         // Aufrufs an webauthn bleibt so keine Datenbankverbindung belegt.
@@ -318,6 +349,7 @@ impl Auth {
 
     pub async fn resolve_session(&self, token: &str) -> Result<Uuid, AuthError> {
         let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
+        let mut tx = db::begin(&self.pool).await?;
         let (session, account, stale): (Uuid, Uuid, bool) = sqlx::query_as(
             "SELECT s.id, a.id, s.last_used_at < now() - interval '5 minutes'
              FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
@@ -326,31 +358,34 @@ impl Auth {
                AND s.created_at > now() - interval '30 days'",
         )
         .bind(hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(AuthError::Unauthenticated)?;
         // Nicht bei jedem Request schreiben; fünf Minuten sind gegen sieben Tage belanglos.
         if stale {
             sqlx::query("UPDATE iam.sessions SET last_used_at = now() WHERE id = $1")
                 .bind(session)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(account)
     }
 
     /// Löscht Abgelaufenes. Gültig ist es schon vorher nicht mehr, das prüft jede Abfrage selbst.
     pub async fn purge(&self) -> Result<(), AuthError> {
+        let mut tx = db::begin(&self.pool).await?;
         sqlx::query("DELETE FROM iam.ceremonies WHERE expires_at <= now()")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "DELETE FROM iam.sessions
              WHERE last_used_at <= now() - interval '7 days'
                 OR created_at <= now() - interval '30 days'",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -359,7 +394,7 @@ impl Auth {
     pub async fn run_purge(&self) {
         loop {
             tokio::time::sleep(PURGE_INTERVAL).await;
-            if let Err(error) = self.purge().await {
+            if let Err(error) = context::limit(PURGE_TIMEOUT, self.purge()).await {
                 tracing::warn!(%error, "Aufräumen fehlgeschlagen");
             }
         }
@@ -367,10 +402,12 @@ impl Auth {
 
     pub async fn logout(&self, token: &str) -> Result<(), AuthError> {
         if let Some(hash) = hash_received(token) {
+            let mut tx = db::begin(&self.pool).await?;
             sqlx::query("DELETE FROM iam.sessions WHERE token_hash = $1")
                 .bind(hash)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         }
         Ok(())
     }
