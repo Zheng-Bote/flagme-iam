@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
-use flagme_iam::{bootstrap, probe, settings::ServiceSettings};
-use service_core::settings;
+use flagme_iam::{SERVICE, bootstrap, settings::ServiceSettings};
+use service_core::{db, settings};
 use url::Url;
 
 #[tokio::main(flavor = "current_thread")]
@@ -20,9 +20,9 @@ async fn main() -> anyhow::Result<()> {
         .context("public_url")?;
     let options = settings
         .access
-        .connect_options("flagme-iam-bootstrap")
+        .connect_options(SERVICE, "flagme-iam-bootstrap")
         .context("Datenbankzugang")?;
-    let done = bootstrap::run(&probe::pool(options), user_name).await?;
+    let done = bootstrap::run(&db::pool(options), user_name).await?;
     // Im Fragment, damit der Token in keinem Serverlog steht.
     link.set_fragment(Some(&format!("token={}", done.link_token.expose())));
     let state = if done.created {

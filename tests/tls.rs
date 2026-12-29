@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use flagme_iam::probe::{self, ProbeError, check, pool};
+use flagme_iam::probe::{self, check};
 use native_tls::{Identity, TlsAcceptor};
-use service_core::db::{DbSettings, connect_options};
+use service_core::db::{DbError, DbSettings, connect_options, pool};
 use service_core::health::health_reporter;
 
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
@@ -132,11 +132,11 @@ fn server(tls: Option<TlsAcceptor>) -> (u16, JoinHandle<(Vec<u8>, bool)>) {
     (port, task)
 }
 
-async fn probe(port: u16, ca: Option<&Path>) -> ProbeError {
+async fn probe(port: u16, ca: Option<&Path>) -> DbError {
     probe_host("localhost", port, ca).await
 }
 
-async fn probe_host(host: &str, port: u16, ca: Option<&Path>) -> ProbeError {
+async fn probe_host(host: &str, port: u16, ca: Option<&Path>) -> DbError {
     let settings = DbSettings {
         host: host.into(),
         port,
@@ -152,7 +152,7 @@ async fn probe_host(host: &str, port: u16, ca: Option<&Path>) -> ProbeError {
 #[tokio::test]
 async fn server_without_tls_gets_no_plaintext() {
     let (port, task) = server(None);
-    assert_eq!(probe(port, None).await, ProbeError::Tls);
+    assert_eq!(probe(port, None).await, DbError::Tls);
     let (seen, _) = task.join().unwrap();
     assert_eq!(seen, SSL_REQUEST, "nur die TLS-Anfrage, keine Anmeldedaten");
 }
@@ -161,7 +161,7 @@ async fn server_without_tls_gets_no_plaintext() {
 async fn untrusted_certificate_is_rejected() {
     let certs = Certs::new("DNS:localhost");
     let (port, task) = server(Some(certs.acceptor()));
-    assert_eq!(probe(port, None).await, ProbeError::Tls);
+    assert_eq!(probe(port, None).await, DbError::Tls);
     assert!(!task.join().unwrap().1);
 }
 
@@ -169,7 +169,7 @@ async fn untrusted_certificate_is_rejected() {
 async fn certificate_for_another_host_is_rejected() {
     let certs = Certs::new("DNS:other.test");
     let (port, task) = server(Some(certs.acceptor()));
-    assert_eq!(probe(port, Some(&certs.ca())).await, ProbeError::Tls);
+    assert_eq!(probe(port, Some(&certs.ca())).await, DbError::Tls);
     assert!(!task.join().unwrap().1);
 }
 
@@ -178,7 +178,7 @@ async fn matching_certificate_is_accepted() {
     let certs = Certs::new("DNS:localhost");
     let (port, task) = server(Some(certs.acceptor()));
     // Der Ersatz kann nur TLS; danach bricht die Verbindung ab.
-    assert_ne!(probe(port, Some(&certs.ca())).await, ProbeError::Tls);
+    assert_ne!(probe(port, Some(&certs.ca())).await, DbError::Tls);
     assert!(
         task.join().unwrap().1,
         "Anmeldung läuft durch den TLS-Kanal"
@@ -194,7 +194,7 @@ async fn unreachable_server_ends_in_time() {
     let started = std::time::Instant::now();
     assert!(matches!(
         probe(port, None).await,
-        ProbeError::Timeout | ProbeError::Network(_)
+        DbError::Timeout | DbError::Network(_)
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }
@@ -240,9 +240,9 @@ async fn probe_keeps_running_and_reconnects() {
 #[test]
 fn log_messages_name_no_credentials() {
     let errors = [
-        ProbeError::Timeout,
-        ProbeError::Tls,
-        ProbeError::from_sqlstate(Some("28P01")),
+        DbError::Timeout,
+        DbError::Tls,
+        DbError::from_sqlstate(Some("28P01")),
     ];
     for error in errors {
         let text = error.to_string();
@@ -259,7 +259,7 @@ async fn ip_address_must_be_in_the_certificate() {
         let certs = Certs::new(san);
         let (port, task) = server(Some(certs.acceptor()));
         let error = probe_host("127.0.0.1", port, Some(&certs.ca())).await;
-        assert_eq!(error != ProbeError::Tls, accepted, "{san}: {error}");
+        assert_eq!(error != DbError::Tls, accepted, "{san}: {error}");
         assert_eq!(task.join().unwrap().1, accepted, "{san}");
     }
 }

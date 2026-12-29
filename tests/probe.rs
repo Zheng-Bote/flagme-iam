@@ -1,4 +1,5 @@
-use flagme_iam::probe::{ProbeError, statuses};
+use flagme_iam::probe::statuses;
+use service_core::db::DbError;
 use service_core::health::Serving;
 
 #[test]
@@ -6,22 +7,18 @@ fn health_entries_follow_the_cause() {
     let cases = [
         (Ok(()), Serving::Serving, Serving::Serving),
         (
-            Err(ProbeError::Timeout),
+            Err(DbError::Timeout),
             Serving::NotServing,
             Serving::NotServing,
         ),
+        (Err(DbError::Tls), Serving::NotServing, Serving::NotServing),
         (
-            Err(ProbeError::Tls),
-            Serving::NotServing,
-            Serving::NotServing,
-        ),
-        (
-            Err(ProbeError::from_sqlstate(Some("42P01"))),
+            Err(DbError::from_sqlstate(Some("42P01"))),
             Serving::NotServing,
             Serving::Serving,
         ),
         (
-            Err(ProbeError::from_sqlstate(Some("28P01"))),
+            Err(DbError::from_sqlstate(Some("28P01"))),
             Serving::NotServing,
             Serving::NotServing,
         ),

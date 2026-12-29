@@ -154,13 +154,13 @@ impl AuthService for AuthApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::ProbeError;
+    use service_core::db::DbError;
 
     #[test]
     fn only_outages_are_retryable() {
-        let database = |code: &str| AuthError::from(ProbeError::from_sqlstate(Some(code)));
+        let database = |code: &str| AuthError::from(DbError::from_sqlstate(Some(code)));
         for (error, expected) in [
-            (AuthError::from(ProbeError::Timeout), Code::Unavailable),
+            (AuthError::from(DbError::Timeout), Code::Unavailable),
             (database("57P01"), Code::Unavailable),
             (webauthn(Code::Unavailable), Code::Unavailable),
             (webauthn(Code::Cancelled), Code::Unavailable),
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn expired_time_stays_a_deadline() {
         // 57014: `statement_timeout` hat die Abfrage abgebrochen.
-        let database = AuthError::from(ProbeError::from_sqlstate(Some("57014")));
+        let database = AuthError::from(DbError::from_sqlstate(Some("57014")));
         for error in [database, webauthn(Code::DeadlineExceeded)] {
             assert_eq!(Status::from(error).code(), Code::DeadlineExceeded);
         }
