@@ -1,5 +1,6 @@
 //! Identität und Zugriff. Konten, Passkeys und Sessions.
 
+pub mod audit;
 pub mod auth;
 pub mod bootstrap;
 pub mod probe;
@@ -7,19 +8,21 @@ pub mod service;
 pub mod settings;
 pub mod token;
 
+use service_core::db::migrations_in;
 use sqlx::migrate::Migrator;
+
+/// Name in Geheimnisdateien und Logs (AD-26).
+pub const SERVICE: &str = "iam";
+pub const SCHEMA: &str = "iam";
 
 /// Eingebettete Migrationen; ausgeführt nur von `flagme-iam-migrate`.
 #[must_use]
 pub fn migrator() -> Migrator {
-    let mut migrator = sqlx::migrate!("./migrations");
-    // Historie im eigenen Schema (AD-28), unabhängig vom search_path der Rolle.
-    migrator.dangerous_set_table_name("iam._sqlx_migrations");
-    migrator
+    migrations_in(SCHEMA, sqlx::migrate!("./migrations"))
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 2;
+pub const MIN_SCHEMA_VERSION: i64 = 3;
 
 #[cfg(test)]
 mod tests {

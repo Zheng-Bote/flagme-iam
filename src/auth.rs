@@ -10,18 +10,27 @@ use service_core::contracts::webauthn::v1::{
     FinishAuthenticationRequest, FinishRegistrationRequest, StartAuthenticationRequest,
     StartRegistrationRequest,
 };
-use service_core::db::{self, BeginError};
+use service_core::db::{self, BeginError, DbError};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::audit::{self, Event};
 use crate::bootstrap::lock_account;
-use crate::probe::ProbeError;
 use crate::token::{RandomError, Token, hash_received};
 
 const PURGE_INTERVAL: Duration = Duration::from_secs(60);
 /// Nach langem Stillstand kann viel zu löschen sein.
 const PURGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bedingung für eine noch gültige Session `s` des Kontos `a` (AD-47).
+macro_rules! session_is_valid {
+    () => {
+        "a.status = 'active'
+               AND s.last_used_at > now() - interval '7 days'
+               AND s.created_at > now() - interval '30 days'"
+    };
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -35,7 +44,7 @@ pub enum AuthError {
     #[error("Zeit des Aufrufs abgelaufen")]
     Deadline,
     #[error("Datenbank: {0}")]
-    Database(ProbeError),
+    Database(DbError),
     #[error("webauthn antwortet nicht: {0:?}")]
     Webauthn(tonic::Code),
     #[error(transparent)]
@@ -59,10 +68,10 @@ impl AuthError {
     }
 }
 
-impl From<ProbeError> for AuthError {
-    fn from(error: ProbeError) -> Self {
+impl From<DbError> for AuthError {
+    fn from(error: DbError) -> Self {
         match error {
-            ProbeError::Deadline => Self::Deadline,
+            DbError::Deadline => Self::Deadline,
             error => Self::Database(error),
         }
     }
@@ -70,13 +79,13 @@ impl From<ProbeError> for AuthError {
 
 impl From<sqlx::Error> for AuthError {
     fn from(error: sqlx::Error) -> Self {
-        ProbeError::from(error).into()
+        DbError::from(error).into()
     }
 }
 
 impl From<BeginError> for AuthError {
     fn from(error: BeginError) -> Self {
-        ProbeError::from(error).into()
+        DbError::from(error).into()
     }
 }
 
@@ -118,6 +127,7 @@ fn credential_id(response_json: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(parsed.raw_id).ok()
 }
 
+/// Jede neue Session ist eine Anmeldung und steht als solche im Audit-Log.
 async fn open_session(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
@@ -128,6 +138,7 @@ async fn open_session(
         .bind(session.hash())
         .execute(&mut **tx)
         .await?;
+    audit::record(tx, Event::SignedIn, account).await?;
     Ok(SignedIn { account, session })
 }
 
@@ -255,6 +266,7 @@ impl Auth {
         if stored.rows_affected() != 1 {
             return Err(AuthError::Rejected);
         }
+        audit::record(&mut tx, Event::PasskeyRegistered, account).await?;
         let signed_in = open_session(&mut tx, account).await?;
         tx.commit().await?;
         tracing::info!(%account, "Passkey eingerichtet");
@@ -350,13 +362,12 @@ impl Auth {
     pub async fn resolve_session(&self, token: &str) -> Result<Uuid, AuthError> {
         let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
         let mut tx = db::begin(&self.pool).await?;
-        let (session, account, stale): (Uuid, Uuid, bool) = sqlx::query_as(
+        let (session, account, stale): (Uuid, Uuid, bool) = sqlx::query_as(concat!(
             "SELECT s.id, a.id, s.last_used_at < now() - interval '5 minutes'
              FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
-             WHERE s.token_hash = $1 AND a.status = 'active'
-               AND s.last_used_at > now() - interval '7 days'
-               AND s.created_at > now() - interval '30 days'",
-        )
+             WHERE s.token_hash = $1 AND ",
+            session_is_valid!()
+        ))
         .bind(hash)
         .fetch_optional(&mut *tx)
         .await?
@@ -400,13 +411,23 @@ impl Auth {
         }
     }
 
+    /// Löscht die Session. Ein Ereignis ist das nur, wenn sie noch galt; von mehreren
+    /// gleichzeitigen Aufrufen löscht genau einer die Zeile.
     pub async fn logout(&self, token: &str) -> Result<(), AuthError> {
         if let Some(hash) = hash_received(token) {
             let mut tx = db::begin(&self.pool).await?;
-            sqlx::query("DELETE FROM iam.sessions WHERE token_hash = $1")
-                .bind(hash)
-                .execute(&mut *tx)
-                .await?;
+            let ended: Option<(Uuid, bool)> = sqlx::query_as(concat!(
+                "DELETE FROM iam.sessions s USING iam.accounts a
+                 WHERE s.token_hash = $1 AND a.id = s.account_id
+                 RETURNING a.id, ",
+                session_is_valid!()
+            ))
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((account, true)) = ended {
+                audit::record(&mut tx, Event::SignedOut, account).await?;
+            }
             tx.commit().await?;
         }
         Ok(())

@@ -3,6 +3,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::audit::{self, Event};
 use crate::token::{RandomError, Token};
 
 /// Sperrt parallele Bootstraps, solange es noch kein Konto gibt.
@@ -97,6 +98,7 @@ pub async fn run(pool: &PgPool, user_name: &str) -> Result<Bootstrap, BootstrapE
     .bind(link_token.hash())
     .execute(&mut *tx)
     .await?;
+    audit::record(&mut tx, Event::Bootstrap, account).await?;
     tx.commit().await?;
     Ok(Bootstrap {
         user_name,

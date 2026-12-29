@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use flagme_iam::audit::AuditApi;
 use flagme_iam::auth::{Auth, AuthError, Ceremony, SignedIn};
 use flagme_iam::bootstrap::{self, Bootstrap, BootstrapError};
-use flagme_iam::probe::ProbeError;
-use flagme_iam::settings::{Access, TestSettings};
-use flagme_iam::{migrator, probe};
+use flagme_iam::{SERVICE, migrator, probe};
 use service_core::client::channel;
+use service_core::contracts::iam::v1::audit_service_server::AuditService as _;
+use service_core::contracts::iam::v1::{
+    AckEventsRequest, AuditEventKind, ListEventsRequest, ListEventsResponse,
+};
 use service_core::contracts::webauthn::v1::webauthn_service_server::{
     WebauthnService, WebauthnServiceServer,
 };
@@ -23,7 +26,8 @@ use service_core::contracts::webauthn::v1::{
     FinishRegistrationResponse, StartAuthenticationRequest, StartAuthenticationResponse,
     StartRegistrationRequest, StartRegistrationResponse,
 };
-use service_core::{context, db, settings};
+use service_core::db::{self, Access, DbError, TestSettings};
+use service_core::{context, settings};
 use sqlx::{Connection as _, Executor as _, PgConnection, PgPool};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -129,7 +133,7 @@ async fn world() -> World {
     guard(&settings.app);
     guard(&settings.owner);
     let mut owner =
-        PgConnection::connect_with(&settings.owner.connect_options("iam-test").unwrap())
+        PgConnection::connect_with(&settings.owner.connect_options(SERVICE, "iam-test").unwrap())
             .await
             .unwrap();
     let database: String = sqlx::query_scalar("SELECT current_database()")
@@ -145,14 +149,14 @@ async fn world() -> World {
         .unwrap();
     owner
         .execute(
-            "DROP TABLE IF EXISTS iam.sessions, iam.ceremonies, iam.passkeys, iam.setup_links,
-             iam.accounts, iam._sqlx_migrations",
+            "DROP TABLE IF EXISTS iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
+             iam.setup_links, iam.accounts, iam._sqlx_migrations",
         )
         .await
         .unwrap();
     migrator().run(&mut owner).await.unwrap();
 
-    let app = probe::pool(settings.app.connect_options("iam-test").unwrap());
+    let app = db::pool(settings.app.connect_options(SERVICE, "iam-test").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("webauthn.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -219,6 +223,35 @@ impl World {
             .unwrap()
     }
 
+    /// Vorgemerkte Ereignisse der Reihe nach, wie die api sie sieht.
+    async fn listed(&self) -> ListEventsResponse {
+        AuditApi(self.app.clone())
+            .list_events(Request::new(ListEventsRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn events(&self) -> Vec<Seen> {
+        let listed = self.listed().await;
+        assert!(!listed.has_more);
+        listed
+            .events
+            .iter()
+            .map(|e| {
+                let request = e.request_id.as_deref().map(|id| id.parse().unwrap());
+                (e.kind(), e.account_id.parse().unwrap(), request)
+            })
+            .collect()
+    }
+
+    async fn ack(&self, ids: Vec<String>) -> Result<(), Status> {
+        AuditApi(self.app.clone())
+            .ack_events(Request::new(AckEventsRequest { ids }))
+            .await
+            .map(|_| ())
+    }
+
     async fn resolves(&self, session: &SignedIn) -> bool {
         match self.auth.resolve_session(session.session.expose()).await {
             Ok(account) => {
@@ -229,6 +262,16 @@ impl World {
             Err(error) => panic!("{error}"),
         }
     }
+}
+
+/// Art, Konto und Request-ID eines Ereignisses.
+type Seen = (AuditEventKind, Uuid, Option<Uuid>);
+
+/// Führt `work` wie die Schicht vor dem Service unter einer eigenen Request-ID aus.
+async fn requested<F: Future>(work: F) -> (Uuid, F::Output) {
+    let id = Uuid::now_v7();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    (id, context::scope(id, deadline, work).await)
 }
 
 macro_rules! assert_error {
@@ -478,6 +521,7 @@ async fn no_token_is_stored_in_plain_text() {
         "passkeys",
         "ceremonies",
         "sessions",
+        "audit_outbox",
     ] {
         let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT t::text FROM iam.{table} t"
@@ -522,6 +566,9 @@ async fn the_service_role_cannot_change_accounts_or_schema() {
         "DELETE FROM iam.accounts",
         "DELETE FROM iam.passkeys",
         "UPDATE iam.setup_links SET expires_at = now()",
+        "UPDATE iam.audit_outbox SET kind = 'signed_in'",
+        "INSERT INTO iam.audit_outbox (kind, account_id, occurred_at)
+         VALUES ('signed_in', uuidv7(), now())",
         "CREATE TABLE iam.probe ()",
     ] {
         let error = w.app.execute(sql).await.unwrap_err();
@@ -574,13 +621,13 @@ async fn several_statements_together_end_with_the_call() {
             match slept {
                 Ok(_) => done += 1,
                 // Die Transaktion fällt erst hier; beendet hat sie schon PostgreSQL.
-                Err(error) => break (done, ProbeError::from(error)),
+                Err(error) => break (done, DbError::from(error)),
             }
             assert!(done < 10, "ohne Grenze");
         }
     })
     .await;
-    assert_eq!(failed, (2, ProbeError::Deadline));
+    assert_eq!(failed, (2, DbError::Deadline));
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 
@@ -588,4 +635,165 @@ async fn several_statements_together_end_with_the_call() {
     let free = "SELECT pg_try_advisory_lock(7)::int::bigint";
     assert_eq!(w.count(free).await, 1);
     assert!(probe::check(&w.app).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn every_change_leaves_its_event() {
+    use AuditEventKind::{Bootstrap, PasskeyRegistered, SignedIn, SignedOut};
+    let mut w = world().await;
+    let (setup, (_, first)) = requested(w.set_up()).await;
+    let account = first.account;
+    let expected = [
+        (Bootstrap, account, Some(setup)),
+        (PasskeyRegistered, account, Some(setup)),
+        (SignedIn, account, Some(setup)),
+    ];
+    assert_eq!(w.events().await, expected);
+    w.sql("DELETE FROM iam.audit_outbox").await;
+
+    let (login, second) = requested(w.log_in(1, 2)).await;
+    let second = second.unwrap();
+    let (logout, done) = requested(w.auth.logout(second.session.expose())).await;
+    done.unwrap();
+    assert_eq!(
+        w.events().await,
+        [
+            (SignedIn, account, Some(login)),
+            (SignedOut, account, Some(logout)),
+        ]
+    );
+    // Die Zeit ist die der Änderung, genau auf die Mikrosekunde.
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    w.sql("DELETE FROM iam.sessions").await;
+    w.log_in(1, 3).await.unwrap();
+    let created = "SELECT (extract(epoch FROM created_at) * 1000000)::bigint FROM iam.sessions";
+    let created = w.count(created).await;
+    assert_eq!(w.listed().await.events[0].occurred_at_micros, created);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn bootstrap_events_have_no_request() {
+    let mut w = world().await;
+    w.bootstrap().await;
+    w.bootstrap().await;
+    let account: Uuid = sqlx::query_scalar("SELECT id FROM iam.accounts")
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+    let event = (AuditEventKind::Bootstrap, account, None);
+    assert_eq!(w.events().await, [event, event]);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn rejected_changes_leave_no_event() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    assert_error!(
+        bootstrap::run(&w.app, "admin").await,
+        BootstrapError::AlreadySetUp
+    );
+    assert_error!(w.log_in(1, 1).await, AuthError::Rejected);
+    assert_error!(w.log_in(2, 9).await, AuthError::Rejected);
+
+    // Abmelden ohne gültige Session gelingt, ist aber keine Abmeldung.
+    for unknown in [B64.encode([7; 32]), String::new(), "x".into()] {
+        w.auth.logout(&unknown).await.unwrap();
+    }
+    let mut expired = session;
+    for (counter, sql) in [
+        (
+            2,
+            "UPDATE iam.sessions SET last_used_at = now() - interval '7 days'",
+        ),
+        (
+            3,
+            "UPDATE iam.sessions SET created_at = now() - interval '30 days'",
+        ),
+        (4, "UPDATE iam.accounts SET status = 'disabled'"),
+    ] {
+        w.sql(sql).await;
+        w.auth.logout(expired.session.expose()).await.unwrap();
+        assert_eq!(w.count("SELECT count(*) FROM iam.sessions").await, 0);
+        assert_eq!(w.events().await, [], "{sql}");
+        w.sql("UPDATE iam.accounts SET status = 'active'").await;
+        expired = w.log_in(1, counter).await.unwrap();
+        w.sql("DELETE FROM iam.audit_outbox").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn parallel_logouts_are_one_event() {
+    let mut w = world().await;
+    let (_, mut session) = w.set_up().await;
+    for counter in 2..12 {
+        w.sql("DELETE FROM iam.audit_outbox").await;
+        let logout = || w.auth.logout(session.session.expose());
+        let (a, b, c) = tokio::join!(logout(), logout(), logout());
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        let kinds: Vec<_> = w.events().await.iter().map(|e| e.0).collect();
+        assert_eq!(kinds, [AuditEventKind::SignedOut]);
+        session = w.log_in(1, counter).await.unwrap();
+    }
+}
+
+/// Lässt sich das Ereignis nicht vormerken, gilt auch die Änderung nicht.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_change_without_its_event_does_not_happen() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("REVOKE INSERT (kind, account_id, request_id) ON iam.audit_outbox FROM iam_app")
+        .await;
+    assert_error!(w.log_in(1, 2).await, AuthError::Database(_));
+    assert_error!(
+        w.auth.logout(session.session.expose()).await,
+        AuthError::Database(_)
+    );
+    assert!(w.resolves(&session).await);
+    assert_eq!(w.count("SELECT count(*) FROM iam.sessions").await, 1);
+    assert_eq!(
+        w.count("SELECT convert_from(credential, 'UTF8')::bigint FROM iam.passkeys")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn events_wait_until_they_are_acknowledged() {
+    let mut w = world().await;
+    w.sql(
+        "INSERT INTO iam.audit_outbox (kind, account_id, occurred_at)
+         SELECT 'signed_in', uuidv7(), timestamptz 'epoch' + n * interval '1 second'
+         FROM generate_series(1, 101) n",
+    )
+    .await;
+    let first = w.listed().await;
+    assert_eq!((first.events.len(), first.has_more), (100, true));
+    let seconds: Vec<_> = first
+        .events
+        .iter()
+        .map(|e| e.occurred_at_micros / 1_000_000)
+        .collect();
+    assert_eq!(seconds, (1..=100).collect::<Vec<_>>(), "älteste zuerst");
+    assert_eq!(w.listed().await, first, "ohne Quittung kommt dasselbe");
+
+    let mut ids: Vec<String> = first.events.into_iter().map(|e| e.id).collect();
+    let mut broken = ids.clone();
+    broken.push("x".into());
+    let refused = w.ack(broken).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(w.count("SELECT count(*) FROM iam.audit_outbox").await, 101);
+
+    ids.push(Uuid::now_v7().to_string());
+    w.ack(ids.clone()).await.unwrap();
+    w.ack(ids).await.unwrap();
+    let rest = w.listed().await;
+    assert_eq!((rest.events.len(), rest.has_more), (1, false));
+    assert_eq!(rest.events[0].occurred_at_micros, 101_000_000);
 }

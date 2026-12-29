@@ -8,6 +8,8 @@ Identität und Zugriff. Konten, Passkeys, Einrichtungslinks und Sessions; die Pr
 - `flagme-iam-migrate <einstellungen.json>` läuft als eigener Schritt mit der Rolle `iam_owner`.
 - `flagme-iam-bootstrap <einstellungen.json> <benutzername>` legt den ersten Admin an und gibt seinen Einrichtungslink aus.
 
+Bootstrap, Passkey-Einrichtung, Anmeldung und Abmeldung merken in derselben Transaktion ein Audit-Ereignis in `iam.audit_outbox` vor. Die api holt es über `AuditService` ab und quittiert; Quittiertes wird sofort gelöscht.
+
 `tests/database.rs` prüft alle Abläufe gegen die Datenbank `flagme_test` und läuft nur über `deploy/dev/flagme test-db` im Haupt-Repo.
 
 Jede Abfrage des Service läuft in einer Transaktion aus `service_core::db::begin`; `statement_timeout` und `transaction_timeout` begrenzen sie auf die Restzeit des Aufrufs. `default_timeout_ms` in den Einstellungen begrenzt Aufrufe ohne `grpc-timeout` (Vorgabe 5000).
