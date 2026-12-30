@@ -53,6 +53,8 @@ pub enum Event {
         target: Uuid,
         group: Uuid,
     },
+    /// Ein Code hat das neue TOTP bestätigt.
+    TotpRegistered,
 }
 
 impl Event {
@@ -71,6 +73,7 @@ impl Event {
             Self::GroupCreated { .. } => "group_created",
             Self::GroupMemberAdded { .. } => "group_member_added",
             Self::GroupMemberRemoved { .. } => "group_member_removed",
+            Self::TotpRegistered => "totp_registered",
         }
     }
 
@@ -129,6 +132,7 @@ fn kind(stored: &str) -> AuditEventKind {
         "group_created" => AuditEventKind::GroupCreated,
         "group_member_added" => AuditEventKind::GroupMemberAdded,
         "group_member_removed" => AuditEventKind::GroupMemberRemoved,
+        "totp_registered" => AuditEventKind::TotpRegistered,
         _ => AuditEventKind::Unspecified,
     }
 }
@@ -301,6 +305,7 @@ mod tests {
                 AuditEventKind::GroupMemberRemoved,
                 (Some(target), Some(group), None),
             ),
+            (Event::TotpRegistered, AuditEventKind::TotpRegistered, NONE),
         ] {
             assert_eq!(kind(event.as_str()), expected);
             assert_eq!((event.target(), event.group(), event.new_value()), details);

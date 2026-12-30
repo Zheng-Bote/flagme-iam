@@ -1,5 +1,6 @@
 //! Mit falschem Schlüssel oder veränderter Datei startet iam nicht.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -10,6 +11,7 @@ fn start(dir: &Path) -> (bool, String) {
         "socket": dir.join("iam.sock"),
         "webauthn_socket": dir.join("webauthn.sock"),
         "public_url": "http://localhost:4200",
+        "totp_key_file": dir.join("totp-key"),
         "access": {
             "db": { "host": "localhost", "database": "flagme", "user": "iam_app" },
             "secrets_file": dir.join("secrets"),
@@ -44,6 +46,7 @@ fn prepare(service: &str) -> tempfile::TempDir {
     let mut secrets = Secrets::new(Key::read(&key).unwrap(), service).unwrap();
     secrets.seal("db_password", "geheim").unwrap();
     secrets.save(&dir.path().join("secrets")).unwrap();
+    Key::create(&dir.path().join("totp-key"), "k1").unwrap();
     dir
 }
 
@@ -64,4 +67,24 @@ fn foreign_or_changed_entry_stops_the_start() {
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, text.replace("catalog", "iam")).unwrap();
     assert_refused(dir.path());
+}
+
+/// Sonst fiele es erst bei der ersten Anmeldung mit TOTP auf.
+#[test]
+fn without_a_private_totp_key_there_is_no_start() {
+    let dir = prepare("iam");
+    let key = dir.path().join("totp-key");
+    let refused = |expected: &str| {
+        let (success, text) = start(dir.path());
+        assert!(!success);
+        assert!(
+            text.contains("totp_key_file") && text.contains(expected),
+            "{text}"
+        );
+        assert!(!dir.path().join("iam.sock").exists());
+    };
+    std::fs::set_permissions(&key, PermissionsExt::from_mode(0o644)).unwrap();
+    refused("Rechte zu offen");
+    std::fs::remove_file(&key).unwrap();
+    refused("totp-key");
 }

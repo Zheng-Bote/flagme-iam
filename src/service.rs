@@ -5,8 +5,10 @@ use service_core::contracts::common::v1::{ErrorReason, Principal, UserPrincipal,
 use service_core::contracts::iam::v1::auth_service_server::AuthService;
 use service_core::contracts::iam::v1::{
     FinishLoginRequest, FinishLoginResponse, FinishSetupRequest, FinishSetupResponse,
+    FinishTotpSetupRequest, FinishTotpSetupResponse, LoginWithTotpRequest, LoginWithTotpResponse,
     LogoutRequest, LogoutResponse, ResolveSessionRequest, ResolveSessionResponse,
     StartLoginRequest, StartLoginResponse, StartSetupRequest, StartSetupResponse,
+    StartTotpSetupRequest, StartTotpSetupResponse,
 };
 use service_core::rejection;
 use tonic::{Code, Request, Response, Status};
@@ -56,6 +58,16 @@ impl From<AuthError> for Status {
                 ErrorReason::ChangeNotAllowed,
                 "Änderung nicht erlaubt",
             ),
+            AuthError::TotpCodeInvalid => rejection::status(
+                Code::InvalidArgument,
+                ErrorReason::TotpCodeInvalid,
+                "Code falsch",
+            ),
+            AuthError::LoginTooOld => rejection::status(
+                Code::FailedPrecondition,
+                ErrorReason::LoginTooOld,
+                "Anmeldung zu alt",
+            ),
             AuthError::Denied(denied) => denied.into(),
             AuthError::Deadline => {
                 tracing::error!("Zeit abgelaufen");
@@ -65,7 +77,11 @@ impl From<AuthError> for Status {
                 tracing::error!(%error, "Abhängigkeit nicht verfügbar");
                 Self::unavailable("nicht verfügbar")
             }
-            AuthError::Database(_) | AuthError::Webauthn(_) | AuthError::Random(_) => {
+            AuthError::Database(_)
+            | AuthError::Webauthn(_)
+            | AuthError::Random(_)
+            | AuthError::Secret(_)
+            | AuthError::TotpUnusable => {
                 tracing::error!(%error, "interner Fehler");
                 Self::internal("interner Fehler")
             }
@@ -126,6 +142,7 @@ impl AuthService for AuthApi {
             .await
             .map_err(&rejected)?;
         Ok(Response::new(FinishSetupResponse {
+            has_totp: signed_in.account.has_totp,
             principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
         }))
@@ -155,6 +172,7 @@ impl AuthService for AuthApi {
             .await
             .map_err(&rejected)?;
         Ok(Response::new(FinishLoginResponse {
+            has_totp: signed_in.account.has_totp,
             principal: Some(principal(signed_in.account)),
             session_token: signed_in.session.expose().to_owned(),
         }))
@@ -169,6 +187,7 @@ impl AuthService for AuthApi {
             .resolve_session(&request.into_inner().session_token)
             .await?;
         Ok(Response::new(ResolveSessionResponse {
+            has_totp: account.has_totp,
             principal: Some(principal(account)),
         }))
     }
@@ -180,6 +199,48 @@ impl AuthService for AuthApi {
         self.0.logout(&request.into_inner().session_token).await?;
         Ok(Response::new(LogoutResponse {}))
     }
+
+    async fn start_totp_setup(
+        &self,
+        request: Request<StartTotpSetupRequest>,
+    ) -> Result<Response<StartTotpSetupResponse>, Status> {
+        let setup = self
+            .0
+            .start_totp(&request.into_inner().session_token)
+            .await?;
+        Ok(Response::new(StartTotpSetupResponse {
+            secret: setup.secret.as_str().to_owned(),
+            qr_rows: setup.qr_rows,
+        }))
+    }
+
+    async fn finish_totp_setup(
+        &self,
+        request: Request<FinishTotpSetupRequest>,
+    ) -> Result<Response<FinishTotpSetupResponse>, Status> {
+        let request = request.into_inner();
+        self.0
+            .finish_totp(&request.session_token, &request.code)
+            .await?;
+        Ok(Response::new(FinishTotpSetupResponse {}))
+    }
+
+    async fn login_with_totp(
+        &self,
+        request: Request<LoginWithTotpRequest>,
+    ) -> Result<Response<LoginWithTotpResponse>, Status> {
+        let request = request.into_inner();
+        let signed_in = self
+            .0
+            .login_with_totp(&request.user_name, &request.code)
+            .await
+            .map_err(finishing(ErrorReason::LoginRejected))?;
+        Ok(Response::new(LoginWithTotpResponse {
+            has_totp: signed_in.account.has_totp,
+            principal: Some(principal(signed_in.account)),
+            session_token: signed_in.session.expose().to_owned(),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +249,7 @@ mod tests {
     use service_core::caller::Denied;
     use service_core::contracts::Permission;
     use service_core::db::DbError;
+    use service_core::secrets::SecretError;
 
     #[test]
     fn only_outages_are_retryable() {
@@ -224,6 +286,7 @@ mod tests {
                 id,
                 role,
                 groups: vec![group],
+                has_totp: false,
             };
             let Some(Kind::User(user)) = principal(account).kind else {
                 panic!("kein Konto");
@@ -302,6 +365,22 @@ mod tests {
                 Code::FailedPrecondition,
                 Some(ErrorReason::ChangeNotAllowed),
             ),
+            (
+                AuthError::TotpCodeInvalid.into(),
+                Code::InvalidArgument,
+                Some(ErrorReason::TotpCodeInvalid),
+            ),
+            (
+                AuthError::LoginTooOld.into(),
+                Code::FailedPrecondition,
+                Some(ErrorReason::LoginTooOld),
+            ),
+            (
+                AuthError::Secret(SecretError::WrongKeyId).into(),
+                Code::Internal,
+                None,
+            ),
+            (AuthError::TotpUnusable.into(), Code::Internal, None),
             // Ausfall und abgewiesener Beginn sind keine fachlichen Ablehnungen.
             (webauthn(Code::Unavailable).into(), Code::Unavailable, None),
             (AuthError::Rejected.into(), Code::InvalidArgument, None),

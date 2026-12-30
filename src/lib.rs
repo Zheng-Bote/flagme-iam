@@ -1,4 +1,4 @@
-//! Identität und Zugriff. Konten, Gruppen, Passkeys und Sessions.
+//! Identität und Zugriff. Konten, Gruppen, Passkeys, TOTP und Sessions.
 
 pub mod accounts;
 pub mod audit;
@@ -9,6 +9,7 @@ pub mod probe;
 pub mod service;
 pub mod settings;
 pub mod token;
+pub mod totp;
 
 use service_core::db::migrations_in;
 use sqlx::migrate::Migrator;
@@ -24,7 +25,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 5;
+pub const MIN_SCHEMA_VERSION: i64 = 6;
 
 #[cfg(test)]
 mod tests {
