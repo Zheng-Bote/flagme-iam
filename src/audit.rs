@@ -55,6 +55,10 @@ pub enum Event {
     },
     /// Ein Code hat das neue TOTP bestätigt.
     TotpRegistered,
+    /// Alle Passkeys, TOTP und Sessions des Kontos gelöscht.
+    FactorsReset {
+        target: Uuid,
+    },
 }
 
 impl Event {
@@ -74,6 +78,7 @@ impl Event {
             Self::GroupMemberAdded { .. } => "group_member_added",
             Self::GroupMemberRemoved { .. } => "group_member_removed",
             Self::TotpRegistered => "totp_registered",
+            Self::FactorsReset { .. } => "factors_reset",
         }
     }
 
@@ -92,7 +97,8 @@ impl Event {
             | Self::RoleChanged { target, .. }
             | Self::StatusChanged { target, .. }
             | Self::GroupMemberAdded { target, .. }
-            | Self::GroupMemberRemoved { target, .. } => Some(target),
+            | Self::GroupMemberRemoved { target, .. }
+            | Self::FactorsReset { target } => Some(target),
             _ => None,
         }
     }
@@ -133,6 +139,7 @@ fn kind(stored: &str) -> AuditEventKind {
         "group_member_added" => AuditEventKind::GroupMemberAdded,
         "group_member_removed" => AuditEventKind::GroupMemberRemoved,
         "totp_registered" => AuditEventKind::TotpRegistered,
+        "factors_reset" => AuditEventKind::FactorsReset,
         _ => AuditEventKind::Unspecified,
     }
 }
@@ -306,6 +313,11 @@ mod tests {
                 (Some(target), Some(group), None),
             ),
             (Event::TotpRegistered, AuditEventKind::TotpRegistered, NONE),
+            (
+                Event::FactorsReset { target },
+                AuditEventKind::FactorsReset,
+                (Some(target), None, None),
+            ),
         ] {
             assert_eq!(kind(event.as_str()), expected);
             assert_eq!((event.target(), event.group(), event.new_value()), details);

@@ -9,8 +9,8 @@ use service_core::contracts::iam::v1::account_service_server::AccountService;
 use service_core::contracts::iam::v1::{
     Account, CreateAccountRequest, CreateAccountResponse, CreateGroupRequest, CreateGroupResponse,
     CreateSetupLinkRequest, CreateSetupLinkResponse, Group, GroupSelection, ListAccountsRequest,
-    ListAccountsResponse, ListGroupsRequest, ListGroupsResponse, SetupLink, UpdateAccountRequest,
-    UpdateAccountResponse,
+    ListAccountsResponse, ListGroupsRequest, ListGroupsResponse, ResetFactorsRequest,
+    ResetFactorsResponse, SetupLink, UpdateAccountRequest, UpdateAccountResponse,
 };
 use service_core::contracts::{AccountStatus, Permission, Role};
 use service_core::db;
@@ -169,8 +169,10 @@ impl Accounts {
     }
 
     /// Beginnt eine Änderung durch `actor`. Der Principal ist älter als diese Transaktion;
-    /// Rolle und Status gelten deshalb nur, wenn sie hier unter der Sperre noch stimmen.
-    /// So kann von zwei Admins, die sich gegenseitig sperren, nur einer gewinnen.
+    /// Rolle und Status gelten deshalb nur, wenn sie hier unter der Sperre noch stimmen, und
+    /// der Handelnde braucht noch eine Session: Das Zurücksetzen seiner Faktoren ändert weder
+    /// Rolle noch Status. So kann von zwei Admins, die sich gegenseitig sperren oder
+    /// zurücksetzen, nur einer gewinnen.
     async fn begin_change(
         &self,
         actor: Uuid,
@@ -181,11 +183,13 @@ impl Accounts {
         for account in BTreeSet::from([actor, target.unwrap_or(actor)]) {
             lock_account(&mut tx, account).await?;
         }
-        let current: Option<(String, String)> =
-            sqlx::query_as("SELECT role, status FROM iam.accounts WHERE id = $1")
-                .bind(actor)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current: Option<(String, String)> = sqlx::query_as(
+            "SELECT role, status FROM iam.accounts a WHERE id = $1
+               AND EXISTS (SELECT FROM iam.sessions s WHERE s.account_id = a.id)",
+        )
+        .bind(actor)
+        .fetch_optional(&mut *tx)
+        .await?;
         let role = match current {
             Some((role, status)) if status == AccountStatus::Active.as_str() => role,
             _ => return Err(AuthError::Unauthenticated),
@@ -348,6 +352,45 @@ impl Accounts {
         Ok(setup_link(&self.setup_page, &issued))
     }
 
+    /// Löscht alle Faktoren und Sessions des Kontos; ein aktives bekommt einen neuen Link.
+    /// Anmeldung und Einrichtung laufen unter derselben Sperre: Sie sind entweder schon
+    /// fertig, dann fällt hier, was sie hinterlassen haben, oder sie finden nichts mehr vor.
+    pub async fn reset_factors(
+        &self,
+        principal: &Kind,
+        id: &str,
+    ) -> Result<ResetFactorsResponse, AuthError> {
+        let actor = self.require(principal, Permission::UserManage).await?;
+        let target = account_id(id)?;
+        let mut tx = self.begin_change(actor, Some(target)).await?;
+        let status: String = sqlx::query_scalar("SELECT status FROM iam.accounts WHERE id = $1")
+            .bind(target)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AuthError::AccountNotFound)?;
+        // Ohne Passkey gibt es nichts zurückzusetzen; ein zweiter Klick ließe sonst den
+        // Link verfallen, den der Admin gerade weitergibt.
+        if target == actor || !link::has_passkey(&mut tx, target).await? {
+            return Err(AuthError::ChangeNotAllowed);
+        }
+        delete_factors(&mut tx, target).await?;
+        audit::record(&mut tx, Event::FactorsReset { target }, actor).await?;
+        let issued = if status == AccountStatus::Active.as_str() {
+            let issued = link::issue(&mut tx, target).await?;
+            audit::record(&mut tx, Event::SetupLinkIssued { target }, actor).await?;
+            Some(issued)
+        } else {
+            link::revoke_open(&mut tx, target).await?;
+            None
+        };
+        let account = load(&mut tx, target).await?;
+        tx.commit().await?;
+        Ok(ResetFactorsResponse {
+            account: Some(account),
+            setup_link: issued.map(|issued| setup_link(&self.setup_page, &issued)),
+        })
+    }
+
     pub async fn groups(
         &self,
         principal: &Kind,
@@ -423,7 +466,32 @@ async fn change_status(
         return Ok(());
     }
     link::revoke_open(tx, target).await?;
-    // Sortiert wie beim Aufräumen, damit sich beide nicht verklemmen.
+    delete_sessions(tx, target).await
+}
+
+/// Verlangt vorher `lock_account`. TOTP vor den Sessions wie beim Aufräumen, damit sich
+/// beide nicht verklemmen.
+async fn delete_factors(
+    tx: &mut Transaction<'_, Postgres>,
+    target: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM iam.passkeys WHERE account_id = $1")
+        .bind(target)
+        .execute(&mut **tx)
+        .await?;
+    // Auch ein offener Versuch.
+    sqlx::query("DELETE FROM iam.totp WHERE account_id = $1")
+        .bind(target)
+        .execute(&mut **tx)
+        .await?;
+    delete_sessions(tx, target).await
+}
+
+/// Sortiert wie beim Aufräumen, damit sich beide nicht verklemmen.
+async fn delete_sessions(
+    tx: &mut Transaction<'_, Postgres>,
+    target: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM iam.sessions WHERE id IN (
              SELECT id FROM iam.sessions WHERE account_id = $1 ORDER BY id FOR UPDATE)",
@@ -500,6 +568,16 @@ impl AccountService for Accounts {
         Ok(Response::new(CreateSetupLinkResponse {
             setup_link: Some(link),
         }))
+    }
+
+    async fn reset_factors(
+        &self,
+        request: Request<ResetFactorsRequest>,
+    ) -> Result<Response<ResetFactorsResponse>, Status> {
+        let (_, extensions, request) = request.into_parts();
+        let principal = caller::principal(&extensions, request.principal)?;
+        let reset = self.reset_factors(&principal, &request.account_id).await?;
+        Ok(Response::new(reset))
     }
 
     async fn list_groups(
@@ -582,10 +660,19 @@ mod tests {
             accounts
                 .create_setup_link(Request::new(CreateSetupLinkRequest {
                     principal: principal(),
-                    account_id: id,
+                    account_id: id.clone(),
                 }))
                 .await
                 .map(drop),
+            AccountService::reset_factors(
+                &accounts,
+                Request::new(ResetFactorsRequest {
+                    principal: principal(),
+                    account_id: id,
+                }),
+            )
+            .await
+            .map(drop),
             accounts
                 .list_groups(Request::new(ListGroupsRequest {
                     principal: principal(),
