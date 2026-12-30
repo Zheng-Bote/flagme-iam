@@ -3,8 +3,10 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
+use service_core::caller::Denied;
 use service_core::client::Channel;
 use service_core::context;
+use service_core::contracts::Role;
 use service_core::contracts::webauthn::v1::webauthn_service_client::WebauthnServiceClient;
 use service_core::contracts::webauthn::v1::{
     FinishAuthenticationRequest, FinishRegistrationRequest, StartAuthenticationRequest,
@@ -41,6 +43,8 @@ pub enum AuthError {
     Rejected,
     #[error("keine gültige Session")]
     Unauthenticated,
+    #[error(transparent)]
+    Denied(#[from] Denied),
     #[error("Zeit des Aufrufs abgelaufen")]
     Deadline,
     #[error("Datenbank: {0}")]
@@ -104,8 +108,16 @@ pub struct Ceremony {
     pub options_json: String,
 }
 
+/// Ein Konto mit gültiger Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Account {
+    pub id: Uuid,
+    /// `None`, wenn dieser Stand die Rolle nicht kennt; dann ist nichts erlaubt (AD-10).
+    pub role: Option<Role>,
+}
+
 pub struct SignedIn {
-    pub account: Uuid,
+    pub account: Account,
     pub session: Token,
 }
 
@@ -133,13 +145,22 @@ async fn open_session(
     account: Uuid,
 ) -> Result<SignedIn, AuthError> {
     let session = Token::random()?;
-    sqlx::query("INSERT INTO iam.sessions (account_id, token_hash) VALUES ($1, $2)")
-        .bind(account)
-        .bind(session.hash())
-        .execute(&mut **tx)
-        .await?;
+    let role: String = sqlx::query_scalar(
+        "INSERT INTO iam.sessions AS s (account_id, token_hash) VALUES ($1, $2)
+         RETURNING (SELECT a.role FROM iam.accounts a WHERE a.id = s.account_id)",
+    )
+    .bind(account)
+    .bind(session.hash())
+    .fetch_one(&mut **tx)
+    .await?;
     audit::record(tx, Event::SignedIn, account).await?;
-    Ok(SignedIn { account, session })
+    Ok(SignedIn {
+        account: Account {
+            id: account,
+            role: Role::from_name(&role),
+        },
+        session,
+    })
 }
 
 impl Auth {
@@ -359,11 +380,12 @@ impl Auth {
         Ok(signed_in)
     }
 
-    pub async fn resolve_session(&self, token: &str) -> Result<Uuid, AuthError> {
+    /// Liest die Rolle jedes Mal neu: Ein Wechsel wirkt ab der nächsten Anfrage.
+    pub async fn resolve_session(&self, token: &str) -> Result<Account, AuthError> {
         let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
         let mut tx = db::begin(&self.pool).await?;
-        let (session, account, stale): (Uuid, Uuid, bool) = sqlx::query_as(concat!(
-            "SELECT s.id, a.id, s.last_used_at < now() - interval '5 minutes'
+        let (session, id, role, stale): (Uuid, Uuid, String, bool) = sqlx::query_as(concat!(
+            "SELECT s.id, a.id, a.role, s.last_used_at < now() - interval '5 minutes'
              FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
              WHERE s.token_hash = $1 AND ",
             session_is_valid!()
@@ -380,7 +402,10 @@ impl Auth {
                 .await?;
         }
         tx.commit().await?;
-        Ok(account)
+        Ok(Account {
+            id,
+            role: Role::from_name(&role),
+        })
     }
 
     /// Löscht Abgelaufenes. Gültig ist es schon vorher nicht mehr, das prüft jede Abfrage selbst.

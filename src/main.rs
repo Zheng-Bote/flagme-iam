@@ -1,11 +1,13 @@
 use std::process::ExitCode;
 
 use anyhow::Context as _;
+use flagme_iam::accounts::Accounts;
 use flagme_iam::audit::AuditApi;
 use flagme_iam::{SERVICE, auth::Auth, probe, service::AuthApi, settings::ServiceSettings};
 use service_core::client::channel;
 use service_core::contracts::access;
 use service_core::contracts::health::{DB, OVERALL};
+use service_core::contracts::iam::v1::account_service_server::AccountServiceServer;
 use service_core::contracts::iam::v1::audit_service_server::AuditServiceServer;
 use service_core::contracts::iam::v1::auth_service_server::AuthServiceServer;
 use service_core::health::{Serving, health_reporter};
@@ -45,6 +47,7 @@ async fn run() -> anyhow::Result<()> {
         .add_service(health)
         .add_service(AuthServiceServer::new(AuthApi(auth.clone())))
         .add_service(AuditServiceServer::new(AuditApi(pool.clone())))
+        .add_service(AccountServiceServer::new(Accounts(pool.clone())))
         .serve_with_incoming(UnixListenerStream::new(listener));
     tokio::select! {
         result = server => result.context("gRPC-Server")?,

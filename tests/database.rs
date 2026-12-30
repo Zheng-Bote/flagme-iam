@@ -9,14 +9,20 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use flagme_iam::accounts::Accounts;
 use flagme_iam::audit::AuditApi;
-use flagme_iam::auth::{Auth, AuthError, Ceremony, SignedIn};
+use flagme_iam::auth::{Account, Auth, AuthError, Ceremony, SignedIn};
 use flagme_iam::bootstrap::{self, Bootstrap, BootstrapError};
+use flagme_iam::service::AuthApi;
 use flagme_iam::{SERVICE, migrator, probe};
+use service_core::caller::Denied;
 use service_core::client::channel;
+use service_core::contracts::common::v1::{AnonymousPrincipal, principal::Kind};
 use service_core::contracts::iam::v1::audit_service_server::AuditService as _;
+use service_core::contracts::iam::v1::auth_service_server::AuthService as _;
 use service_core::contracts::iam::v1::{
-    AckEventsRequest, AuditEventKind, ListEventsRequest, ListEventsResponse,
+    AckEventsRequest, AuditEventKind, ListAccountsResponse, ListEventsRequest, ListEventsResponse,
+    ResolveSessionRequest,
 };
 use service_core::contracts::webauthn::v1::webauthn_service_server::{
     WebauthnService, WebauthnServiceServer,
@@ -26,6 +32,7 @@ use service_core::contracts::webauthn::v1::{
     FinishRegistrationResponse, StartAuthenticationRequest, StartAuthenticationResponse,
     StartRegistrationRequest, StartRegistrationResponse,
 };
+use service_core::contracts::{Permission, Role};
 use service_core::db::{self, Access, DbError, TestSettings};
 use service_core::{context, settings};
 use sqlx::{Connection as _, Executor as _, PgConnection, PgPool};
@@ -252,6 +259,26 @@ impl World {
             .map(|_| ())
     }
 
+    /// Der Principal, wie ihn die api für diese Session bekommt.
+    async fn principal(&self, session: &SignedIn) -> Kind {
+        AuthApi(self.auth.clone())
+            .resolve_session(Request::new(ResolveSessionRequest {
+                session_token: session.session.expose().to_owned(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .principal
+            .and_then(|p| p.kind)
+            .unwrap()
+    }
+
+    /// Eine Anfrage der Session nach der Kontenliste, die Rolle wird dabei neu gelesen.
+    async fn list(&self, session: &SignedIn) -> Result<ListAccountsResponse, AuthError> {
+        let principal = self.principal(session).await;
+        Accounts(self.app.clone()).list(&principal, 50, 0).await
+    }
+
     async fn resolves(&self, session: &SignedIn) -> bool {
         match self.auth.resolve_session(session.session.expose()).await {
             Ok(account) => {
@@ -262,6 +289,11 @@ impl World {
             Err(error) => panic!("{error}"),
         }
     }
+}
+
+/// Alle Migrationen bis zu dieser Version, wie sie ein älterer Stand hinterlassen hat.
+async fn migrate_to(owner: &mut PgConnection, version: i64) {
+    migrator().run_to(version, owner).await.unwrap();
 }
 
 /// Art, Konto und Request-ID eines Ereignisses.
@@ -563,6 +595,7 @@ async fn the_service_role_cannot_change_accounts_or_schema() {
     let w = world().await;
     for sql in [
         "UPDATE iam.accounts SET status = 'active'",
+        "UPDATE iam.accounts SET role = 'admin'",
         "DELETE FROM iam.accounts",
         "DELETE FROM iam.passkeys",
         "UPDATE iam.setup_links SET expires_at = now()",
@@ -643,7 +676,7 @@ async fn every_change_leaves_its_event() {
     use AuditEventKind::{Bootstrap, PasskeyRegistered, SignedIn, SignedOut};
     let mut w = world().await;
     let (setup, (_, first)) = requested(w.set_up()).await;
-    let account = first.account;
+    let account = first.account.id;
     let expected = [
         (Bootstrap, account, Some(setup)),
         (PasskeyRegistered, account, Some(setup)),
@@ -796,4 +829,191 @@ async fn events_wait_until_they_are_acknowledged() {
     let rest = w.listed().await;
     assert_eq!((rest.events.len(), rest.has_more), (1, false));
     assert_eq!(rest.events[0].occurred_at_micros, 101_000_000);
+}
+
+fn missing(account: Option<Uuid>) -> Denied {
+    Denied {
+        account,
+        permission: Permission::UserRead,
+    }
+}
+
+fn denied(result: Result<ListAccountsResponse, AuthError>) -> Denied {
+    match result {
+        Err(AuthError::Denied(denied)) => denied,
+        Err(other) => panic!("anderer Fehler: {other}"),
+        Ok(_) => panic!("hätte scheitern müssen"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn the_admin_lists_accounts_without_an_event() {
+    let mut w = world().await;
+    let (_, admin) = w.set_up().await;
+    assert_eq!(admin.account.role, Some(Role::Admin));
+    w.sql(
+        "INSERT INTO iam.accounts (user_name, display_name, status, role) VALUES
+         ('zoe', 'Zoë', 'locked', 'editor'), ('ben', 'Ben', 'disabled', 'viewer')",
+    )
+    .await;
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    let listed = w.list(&admin).await.unwrap();
+    let seen: Vec<_> = listed
+        .accounts
+        .iter()
+        .map(|a| [&a.user_name, &a.display_name, &a.status, &a.role].map(String::as_str))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ["admin", "admin", "active", "admin"],
+            ["ben", "Ben", "disabled", "viewer"],
+            ["zoe", "Zoë", "locked", "editor"],
+        ]
+    );
+    assert_eq!(listed.accounts[0].id, admin.account.id.to_string());
+    assert_eq!(listed.total, 3);
+
+    // Die Gesamtzahl gilt für alle Konten, auch hinter dem Ende.
+    let principal = w.principal(&admin).await;
+    let accounts = Accounts(w.app.clone());
+    for (limit, offset, names) in [(1, 1, &["ben"][..]), (100, 2, &["zoe"]), (1, u32::MAX, &[])] {
+        let page = accounts.list(&principal, limit, offset).await.unwrap();
+        let found: Vec<&str> = page.accounts.iter().map(|a| a.user_name.as_str()).collect();
+        assert_eq!((found.as_slice(), page.total), (names, 3));
+    }
+    for limit in [0, 101] {
+        assert_error!(
+            accounts.list(&principal, limit, 0).await,
+            AuthError::Rejected
+        );
+    }
+    assert_eq!(w.events().await, []);
+}
+
+/// Die Session läuft weiter, nur die Rolle wechselt: Es zählt immer die aktuelle.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_changed_role_counts_from_the_next_request() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let account = session.account.id;
+    // Eine Rolle, die dieser Stand nicht kennt, etwa aus einem neueren Schema.
+    w.sql("ALTER TABLE iam.accounts DROP CONSTRAINT accounts_role_check")
+        .await;
+    for sql in [
+        "UPDATE iam.accounts SET role = 'viewer'",
+        "UPDATE iam.accounts SET role = 'editor'",
+        "UPDATE iam.accounts SET role = 'gast'",
+    ] {
+        w.sql("UPDATE iam.accounts SET role = 'admin'").await;
+        w.sql("DELETE FROM iam.audit_outbox").await;
+        assert!(w.list(&session).await.is_ok());
+        w.sql(sql).await;
+        let (request, refused) = requested(w.list(&session)).await;
+        assert_eq!(denied(refused), missing(Some(account)), "{sql}");
+        let event = (AuditEventKind::ActionDenied, account, Some(request));
+        assert_eq!(w.events().await, [event], "{sql}");
+        let listed = w.listed().await;
+        assert_eq!(listed.events[0].permission.as_deref(), Some("user.read"));
+    }
+    // Auch eine neue Anmeldung bekommt nur die aktuelle Rolle.
+    assert_eq!(w.log_in(1, 2).await.unwrap().account.role, None);
+    w.sql("UPDATE iam.accounts SET role = 'viewer'").await;
+    let viewer = w.log_in(1, 3).await.unwrap().account;
+    assert_eq!(viewer.role, Some(Role::Viewer));
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn without_an_account_there_is_no_event() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    let anonymous = Kind::Anonymous(AnonymousPrincipal::default());
+    let refused = Accounts(w.app.clone()).list(&anonymous, 50, 0).await;
+    assert_eq!(denied(refused), missing(None));
+    w.sql("DELETE FROM iam.sessions").await;
+    assert!(!w.resolves(&session).await);
+    assert_eq!(w.events().await, []);
+}
+
+/// Lässt sich die Ablehnung nicht vormerken, ist sie ein Datenbankfehler, und Daten gibt
+/// es trotzdem nicht.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_denial_without_its_event_is_a_failure() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("UPDATE iam.accounts SET role = 'viewer'").await;
+    w.sql("REVOKE INSERT (permission) ON iam.audit_outbox FROM iam_app")
+        .await;
+    assert_error!(w.list(&session).await, AuthError::Database(_));
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn only_denials_name_a_permission() {
+    let mut w = world().await;
+    w.set_up().await;
+    let listed = w.listed().await;
+    assert_eq!(listed.events.len(), 3);
+    assert!(listed.events.iter().all(|e| e.permission.is_none()));
+    for sql in [
+        "INSERT INTO iam.audit_outbox (kind, account_id) VALUES ('action_denied', uuidv7())",
+        "INSERT INTO iam.audit_outbox (kind, account_id, permission)
+         VALUES ('signed_in', uuidv7(), 'user.read')",
+        "INSERT INTO iam.accounts (user_name, display_name, role) VALUES ('x', 'x', 'root')",
+    ] {
+        let error = w.owner.execute(sql).await.unwrap_err();
+        let code = error.as_database_error().and_then(|e| e.code());
+        assert_eq!(code.as_deref(), Some("23514"), "{sql}");
+    }
+}
+
+/// Der vor den Rollen angelegte Admin behält Passkey und Session und darf alles.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn the_first_admin_from_before_roles_becomes_admin() {
+    let mut w = world().await;
+    w.sql(
+        "DROP TABLE iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
+         iam.setup_links, iam.accounts, iam._sqlx_migrations",
+    )
+    .await;
+    migrate_to(&mut w.owner, 3).await;
+    // Wie ein älterer Stand: ohne Rolle. Der Passkey ist der des Ersatzes für webauthn.
+    w.sql(
+        "INSERT INTO iam.accounts (user_name, display_name, is_bootstrap_admin)
+         VALUES ('admin', 'admin', true), ('ben', 'ben', false)",
+    )
+    .await;
+    w.sql(
+        "INSERT INTO iam.passkeys (account_id, credential_id, credential)
+         SELECT id, decode(repeat('01', 16), 'hex'), '1' FROM iam.accounts WHERE is_bootstrap_admin",
+    )
+    .await;
+    migrator().run(&mut w.owner).await.unwrap();
+    // Der ältere Stand kann auch danach noch Konten anlegen.
+    w.sql("INSERT INTO iam.accounts (user_name, display_name) VALUES ('eva', 'eva')")
+        .await;
+
+    let admin = w.log_in(1, 2).await.unwrap();
+    let listed = w.list(&admin).await.unwrap();
+    let roles: Vec<_> = listed
+        .accounts
+        .iter()
+        .map(|a| (a.user_name.as_str(), a.role.as_str()))
+        .collect();
+    assert_eq!(
+        roles,
+        [("admin", "admin"), ("ben", "viewer"), ("eva", "viewer")]
+    );
+    let resolved: Account = w
+        .auth
+        .resolve_session(admin.session.expose())
+        .await
+        .unwrap();
+    assert_eq!(resolved.role, Some(Role::Admin));
 }

@@ -1,5 +1,6 @@
 //! gRPC-Schicht: übersetzt nur zwischen Vertrag und [`Auth`].
 
+use service_core::contracts::Role;
 use service_core::contracts::common::v1::{ErrorReason, Principal, UserPrincipal, principal::Kind};
 use service_core::contracts::iam::v1::auth_service_server::AuthService;
 use service_core::contracts::iam::v1::{
@@ -11,7 +12,7 @@ use service_core::rejection;
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
-use crate::auth::{Auth, AuthError};
+use crate::auth::{Account, Auth, AuthError};
 
 pub struct AuthApi(pub Auth);
 
@@ -30,6 +31,7 @@ impl From<AuthError> for Status {
                 ErrorReason::SessionInvalid,
                 "keine gültige Session",
             ),
+            AuthError::Denied(denied) => denied.into(),
             AuthError::Deadline => {
                 tracing::error!("Zeit abgelaufen");
                 Self::deadline_exceeded("Zeit abgelaufen")
@@ -54,13 +56,18 @@ fn finishing(reason: ErrorReason) -> impl Fn(AuthError) -> Status {
     }
 }
 
-fn principal(account: Uuid) -> Principal {
+fn principal(account: Account) -> Principal {
     Principal {
-        // Gruppen und Berechtigungen folgen mit Story 6.
+        // Gruppen folgen mit Story 7.
         kind: Some(Kind::User(UserPrincipal {
-            user_id: account.to_string(),
+            user_id: account.id.to_string(),
             group_ids: vec![],
-            permissions: vec![],
+            permissions: account
+                .role
+                .map_or(&[][..], Role::permissions)
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
         })),
     }
 }
@@ -154,6 +161,8 @@ impl AuthService for AuthApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use service_core::caller::Denied;
+    use service_core::contracts::Permission;
     use service_core::db::DbError;
 
     #[test]
@@ -176,6 +185,24 @@ mod tests {
 
     fn webauthn(code: Code) -> AuthError {
         Status::new(code, "x").into()
+    }
+
+    #[test]
+    fn the_principal_carries_the_permissions_of_the_role() {
+        for (role, expected) in [
+            (Some(Role::Admin), Role::Admin.permissions()),
+            (Some(Role::Editor), Role::Editor.permissions()),
+            (Some(Role::Viewer), &[][..]),
+            (None, &[][..]),
+        ] {
+            let id = Uuid::from_u128(1);
+            let Some(Kind::User(user)) = principal(Account { id, role }).kind else {
+                panic!("kein Konto");
+            };
+            assert_eq!(user.user_id, id.to_string());
+            let names: Vec<&str> = expected.iter().map(|p| p.as_str()).collect();
+            assert_eq!(user.permissions, names, "{role:?}");
+        }
     }
 
     #[test]
@@ -210,6 +237,15 @@ mod tests {
                 rejected(ErrorReason::LoginRejected),
                 Code::InvalidArgument,
                 Some(ErrorReason::LoginRejected),
+            ),
+            (
+                AuthError::Denied(Denied {
+                    account: None,
+                    permission: Permission::UserRead,
+                })
+                .into(),
+                Code::PermissionDenied,
+                Some(ErrorReason::PermissionMissing),
             ),
             // Ausfall und abgewiesener Beginn sind keine fachlichen Ablehnungen.
             (webauthn(Code::Unavailable).into(), Code::Unavailable, None),
