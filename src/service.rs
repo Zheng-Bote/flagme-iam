@@ -31,6 +31,31 @@ impl From<AuthError> for Status {
                 ErrorReason::SessionInvalid,
                 "keine gültige Session",
             ),
+            AuthError::Invalid => rejection::status(
+                Code::InvalidArgument,
+                ErrorReason::InputInvalid,
+                "Eingabe ungültig",
+            ),
+            AuthError::AccountNotFound => rejection::status(
+                Code::NotFound,
+                ErrorReason::AccountNotFound,
+                "Konto unbekannt",
+            ),
+            AuthError::UserNameTaken => rejection::status(
+                Code::AlreadyExists,
+                ErrorReason::UserNameTaken,
+                "Benutzername vergeben",
+            ),
+            AuthError::GroupNameTaken => rejection::status(
+                Code::AlreadyExists,
+                ErrorReason::GroupNameTaken,
+                "Gruppenname vergeben",
+            ),
+            AuthError::ChangeNotAllowed => rejection::status(
+                Code::FailedPrecondition,
+                ErrorReason::ChangeNotAllowed,
+                "Änderung nicht erlaubt",
+            ),
             AuthError::Denied(denied) => denied.into(),
             AuthError::Deadline => {
                 tracing::error!("Zeit abgelaufen");
@@ -58,10 +83,9 @@ fn finishing(reason: ErrorReason) -> impl Fn(AuthError) -> Status {
 
 fn principal(account: Account) -> Principal {
     Principal {
-        // Gruppen folgen mit Story 7.
         kind: Some(Kind::User(UserPrincipal {
             user_id: account.id.to_string(),
-            group_ids: vec![],
+            group_ids: account.groups.iter().map(Uuid::to_string).collect(),
             permissions: account
                 .role
                 .map_or(&[][..], Role::permissions)
@@ -195,10 +219,16 @@ mod tests {
             (Some(Role::Viewer), &[][..]),
             (None, &[][..]),
         ] {
-            let id = Uuid::from_u128(1);
-            let Some(Kind::User(user)) = principal(Account { id, role }).kind else {
+            let (id, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+            let account = Account {
+                id,
+                role,
+                groups: vec![group],
+            };
+            let Some(Kind::User(user)) = principal(account).kind else {
                 panic!("kein Konto");
             };
+            assert_eq!(user.group_ids, [group.to_string()]);
             assert_eq!(user.user_id, id.to_string());
             let names: Vec<&str> = expected.iter().map(|p| p.as_str()).collect();
             assert_eq!(user.permissions, names, "{role:?}");
@@ -246,6 +276,31 @@ mod tests {
                 .into(),
                 Code::PermissionDenied,
                 Some(ErrorReason::PermissionMissing),
+            ),
+            (
+                AuthError::Invalid.into(),
+                Code::InvalidArgument,
+                Some(ErrorReason::InputInvalid),
+            ),
+            (
+                AuthError::AccountNotFound.into(),
+                Code::NotFound,
+                Some(ErrorReason::AccountNotFound),
+            ),
+            (
+                AuthError::UserNameTaken.into(),
+                Code::AlreadyExists,
+                Some(ErrorReason::UserNameTaken),
+            ),
+            (
+                AuthError::GroupNameTaken.into(),
+                Code::AlreadyExists,
+                Some(ErrorReason::GroupNameTaken),
+            ),
+            (
+                AuthError::ChangeNotAllowed.into(),
+                Code::FailedPrecondition,
+                Some(ErrorReason::ChangeNotAllowed),
             ),
             // Ausfall und abgewiesener Beginn sind keine fachlichen Ablehnungen.
             (webauthn(Code::Unavailable).into(), Code::Unavailable, None),

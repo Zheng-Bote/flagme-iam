@@ -43,6 +43,17 @@ pub enum AuthError {
     Rejected,
     #[error("keine gültige Session")]
     Unauthenticated,
+    #[error("Eingabe ungültig")]
+    Invalid,
+    #[error("Konto unbekannt")]
+    AccountNotFound,
+    #[error("Benutzername vergeben")]
+    UserNameTaken,
+    #[error("Gruppenname vergeben")]
+    GroupNameTaken,
+    /// Nie erlaubt oder nicht in diesem Zustand des Kontos.
+    #[error("Änderung nicht erlaubt")]
+    ChangeNotAllowed,
     #[error(transparent)]
     Denied(#[from] Denied),
     #[error("Zeit des Aufrufs abgelaufen")]
@@ -109,11 +120,12 @@ pub struct Ceremony {
 }
 
 /// Ein Konto mit gültiger Session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub id: Uuid,
     /// `None`, wenn dieser Stand die Rolle nicht kennt; dann ist nichts erlaubt (AD-10).
     pub role: Option<Role>,
+    pub groups: Vec<Uuid>,
 }
 
 pub struct SignedIn {
@@ -139,15 +151,19 @@ fn credential_id(response_json: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(parsed.raw_id).ok()
 }
 
-/// Jede neue Session ist eine Anmeldung und steht als solche im Audit-Log.
+/// Jede neue Session ist eine Anmeldung und steht als solche im Audit-Log. Verlangt vorher
+/// `lock_account` und danach die Prüfung des Status: Sonst überlebte die Session eine
+/// gleichzeitige Sperre.
 async fn open_session(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
 ) -> Result<SignedIn, AuthError> {
     let session = Token::random()?;
-    let role: String = sqlx::query_scalar(
+    let (role, groups): (String, Vec<Uuid>) = sqlx::query_as(
         "INSERT INTO iam.sessions AS s (account_id, token_hash) VALUES ($1, $2)
-         RETURNING (SELECT a.role FROM iam.accounts a WHERE a.id = s.account_id)",
+         RETURNING (SELECT a.role FROM iam.accounts a WHERE a.id = s.account_id),
+                   ARRAY(SELECT m.group_id FROM iam.group_members m
+                         WHERE m.account_id = s.account_id ORDER BY m.group_id)",
     )
     .bind(account)
     .bind(session.hash())
@@ -158,6 +174,7 @@ async fn open_session(
         account: Account {
             id: account,
             role: Role::from_name(&role),
+            groups,
         },
         session,
     })
@@ -357,6 +374,7 @@ impl Auth {
             .await?
             .into_inner();
         let mut tx = db::begin(&self.pool).await?;
+        lock_account(&mut tx, account).await?;
         // Nur wenn der geprüfte Stand noch gilt: Sonst hat eine gleichzeitige Anmeldung
         // den Zähler schon erhöht, oder das Konto ist inzwischen gesperrt. Während des
         // Aufrufs an webauthn bleibt so keine Datenbankverbindung belegt.
@@ -380,20 +398,24 @@ impl Auth {
         Ok(signed_in)
     }
 
-    /// Liest die Rolle jedes Mal neu: Ein Wechsel wirkt ab der nächsten Anfrage.
+    /// Liest Rolle und Gruppen jedes Mal neu: Ein Wechsel wirkt ab der nächsten Anfrage.
     pub async fn resolve_session(&self, token: &str) -> Result<Account, AuthError> {
         let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
         let mut tx = db::begin(&self.pool).await?;
-        let (session, id, role, stale): (Uuid, Uuid, String, bool) = sqlx::query_as(concat!(
-            "SELECT s.id, a.id, a.role, s.last_used_at < now() - interval '5 minutes'
+        let (session, id, role, groups, stale): (Uuid, Uuid, String, Vec<Uuid>, bool) =
+            sqlx::query_as(concat!(
+                "SELECT s.id, a.id, a.role,
+                    ARRAY(SELECT m.group_id FROM iam.group_members m
+                          WHERE m.account_id = a.id ORDER BY m.group_id),
+                    s.last_used_at < now() - interval '5 minutes'
              FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
              WHERE s.token_hash = $1 AND ",
-            session_is_valid!()
-        ))
-        .bind(hash)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(AuthError::Unauthenticated)?;
+                session_is_valid!()
+            ))
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AuthError::Unauthenticated)?;
         // Nicht bei jedem Request schreiben; fünf Minuten sind gegen sieben Tage belanglos.
         if stale {
             sqlx::query("UPDATE iam.sessions SET last_used_at = now() WHERE id = $1")
@@ -405,6 +427,7 @@ impl Auth {
         Ok(Account {
             id,
             role: Role::from_name(&role),
+            groups,
         })
     }
 
@@ -415,9 +438,11 @@ impl Auth {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "DELETE FROM iam.sessions
-             WHERE last_used_at <= now() - interval '7 days'
-                OR created_at <= now() - interval '30 days'",
+            "DELETE FROM iam.sessions WHERE id IN (
+                 SELECT id FROM iam.sessions
+                 WHERE last_used_at <= now() - interval '7 days'
+                    OR created_at <= now() - interval '30 days'
+                 ORDER BY id FOR UPDATE)",
         )
         .execute(&mut *tx)
         .await?;
@@ -425,8 +450,8 @@ impl Auth {
         Ok(())
     }
 
-    /// Der einzige Ort, der mehrere Zeilen auf einmal löscht; so blockieren sich
-    /// gleichzeitige Anmeldungen nicht gegenseitig. Läuft, bis der Service endet.
+    /// Außer dem Sperren eines Kontos löscht nur dies mehrere Zeilen auf einmal; beide nehmen
+    /// Sessions in der Reihenfolge ihrer ID, damit sie sich nicht verklemmen. Läuft, bis der Service endet.
     pub async fn run_purge(&self) {
         loop {
             tokio::time::sleep(PURGE_INTERVAL).await;

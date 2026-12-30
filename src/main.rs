@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use flagme_iam::accounts::Accounts;
 use flagme_iam::audit::AuditApi;
+use flagme_iam::link::SetupPage;
 use flagme_iam::{SERVICE, auth::Auth, probe, service::AuthApi, settings::ServiceSettings};
 use service_core::client::channel;
 use service_core::contracts::access;
@@ -28,6 +29,7 @@ async fn run() -> anyhow::Result<()> {
         .connect_options(SERVICE, "flagme-iam")
         .context("Datenbankzugang")?;
 
+    let setup_page = SetupPage::new(&settings.public_url).context("public_url")?;
     let pool = db::pool(options);
     let auth = Auth::new(pool.clone(), channel(settings.webauthn_socket, SERVICE));
 
@@ -47,7 +49,10 @@ async fn run() -> anyhow::Result<()> {
         .add_service(health)
         .add_service(AuthServiceServer::new(AuthApi(auth.clone())))
         .add_service(AuditServiceServer::new(AuditApi(pool.clone())))
-        .add_service(AccountServiceServer::new(Accounts(pool.clone())))
+        .add_service(AccountServiceServer::new(Accounts::new(
+            pool.clone(),
+            setup_page,
+        )))
         .serve_with_incoming(UnixListenerStream::new(listener));
     tokio::select! {
         result = server => result.context("gRPC-Server")?,
