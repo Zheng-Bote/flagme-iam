@@ -1,9 +1,10 @@
-//! Identität und Zugriff. Konten, Passkeys und Sessions.
+//! Identität und Zugriff. Konten, Gruppen, Passkeys und Sessions.
 
 pub mod accounts;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;
+pub mod link;
 pub mod probe;
 pub mod service;
 pub mod settings;
@@ -23,7 +24,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 4;
+pub const MIN_SCHEMA_VERSION: i64 = 5;
 
 #[cfg(test)]
 mod tests {

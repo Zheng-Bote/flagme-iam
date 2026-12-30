@@ -13,6 +13,7 @@ use flagme_iam::accounts::Accounts;
 use flagme_iam::audit::AuditApi;
 use flagme_iam::auth::{Account, Auth, AuthError, Ceremony, SignedIn};
 use flagme_iam::bootstrap::{self, Bootstrap, BootstrapError};
+use flagme_iam::link::SetupPage;
 use flagme_iam::service::AuthApi;
 use flagme_iam::{SERVICE, migrator, probe};
 use service_core::caller::Denied;
@@ -21,8 +22,9 @@ use service_core::contracts::common::v1::{AnonymousPrincipal, principal::Kind};
 use service_core::contracts::iam::v1::audit_service_server::AuditService as _;
 use service_core::contracts::iam::v1::auth_service_server::AuthService as _;
 use service_core::contracts::iam::v1::{
-    AckEventsRequest, AuditEventKind, ListAccountsResponse, ListEventsRequest, ListEventsResponse,
-    ResolveSessionRequest,
+    AckEventsRequest, AuditEventKind, CreateAccountRequest, CreateAccountResponse, GroupSelection,
+    ListAccountsResponse, ListEventsRequest, ListEventsResponse, ResolveSessionRequest,
+    UpdateAccountRequest,
 };
 use service_core::contracts::webauthn::v1::webauthn_service_server::{
     WebauthnService, WebauthnServiceServer,
@@ -157,7 +159,7 @@ async fn world() -> World {
     owner
         .execute(
             "DROP TABLE IF EXISTS iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
-             iam.setup_links, iam.accounts, iam._sqlx_migrations",
+             iam.setup_links, iam.group_members, iam.groups, iam.accounts, iam._sqlx_migrations",
         )
         .await
         .unwrap();
@@ -273,10 +275,15 @@ impl World {
             .unwrap()
     }
 
+    fn accounts(&self) -> Accounts {
+        let page = SetupPage::new("http://localhost:4200").unwrap();
+        Accounts::new(self.app.clone(), page)
+    }
+
     /// Eine Anfrage der Session nach der Kontenliste, die Rolle wird dabei neu gelesen.
     async fn list(&self, session: &SignedIn) -> Result<ListAccountsResponse, AuthError> {
         let principal = self.principal(session).await;
-        Accounts(self.app.clone()).list(&principal, 50, 0).await
+        self.accounts().list(&principal, 50, 0).await
     }
 
     async fn resolves(&self, session: &SignedIn) -> bool {
@@ -549,6 +556,8 @@ async fn no_token_is_stored_in_plain_text() {
     let mut dump = String::new();
     for table in [
         "accounts",
+        "groups",
+        "group_members",
         "setup_links",
         "passkeys",
         "ceremonies",
@@ -591,12 +600,17 @@ async fn without_webauthn_nothing_is_used_up() {
 
 #[tokio::test]
 #[ignore = "braucht flagme_test"]
-async fn the_service_role_cannot_change_accounts_or_schema() {
+async fn the_service_role_changes_only_role_and_status_of_accounts() {
     let w = world().await;
     for sql in [
-        "UPDATE iam.accounts SET status = 'active'",
-        "UPDATE iam.accounts SET role = 'admin'",
+        "UPDATE iam.accounts SET user_name = 'x'",
+        "UPDATE iam.accounts SET display_name = 'x'",
+        "UPDATE iam.accounts SET is_bootstrap_admin = true",
         "DELETE FROM iam.accounts",
+        "UPDATE iam.groups SET name = 'x'",
+        "DELETE FROM iam.groups",
+        "INSERT INTO iam.groups (id, name) VALUES (uuidv7(), 'x')",
+        "UPDATE iam.group_members SET group_id = uuidv7()",
         "DELETE FROM iam.passkeys",
         "UPDATE iam.setup_links SET expires_at = now()",
         "UPDATE iam.audit_outbox SET kind = 'signed_in'",
@@ -877,7 +891,7 @@ async fn the_admin_lists_accounts_without_an_event() {
 
     // Die Gesamtzahl gilt für alle Konten, auch hinter dem Ende.
     let principal = w.principal(&admin).await;
-    let accounts = Accounts(w.app.clone());
+    let accounts = w.accounts();
     for (limit, offset, names) in [(1, 1, &["ben"][..]), (100, 2, &["zoe"]), (1, u32::MAX, &[])] {
         let page = accounts.list(&principal, limit, offset).await.unwrap();
         let found: Vec<&str> = page.accounts.iter().map(|a| a.user_name.as_str()).collect();
@@ -932,7 +946,7 @@ async fn without_an_account_there_is_no_event() {
     let (_, session) = w.set_up().await;
     w.sql("DELETE FROM iam.audit_outbox").await;
     let anonymous = Kind::Anonymous(AnonymousPrincipal::default());
-    let refused = Accounts(w.app.clone()).list(&anonymous, 50, 0).await;
+    let refused = w.accounts().list(&anonymous, 50, 0).await;
     assert_eq!(denied(refused), missing(None));
     w.sql("DELETE FROM iam.sessions").await;
     assert!(!w.resolves(&session).await);
@@ -979,7 +993,7 @@ async fn the_first_admin_from_before_roles_becomes_admin() {
     let mut w = world().await;
     w.sql(
         "DROP TABLE iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
-         iam.setup_links, iam.accounts, iam._sqlx_migrations",
+         iam.setup_links, iam.group_members, iam.groups, iam.accounts, iam._sqlx_migrations",
     )
     .await;
     migrate_to(&mut w.owner, 3).await;
@@ -1016,4 +1030,754 @@ async fn the_first_admin_from_before_roles_becomes_admin() {
         .await
         .unwrap();
     assert_eq!(resolved.role, Some(Role::Admin));
+}
+
+/// Ein eingerichtetes Mitglied neben dem Admin.
+struct Member {
+    id: String,
+    session: SignedIn,
+}
+
+fn new_account(name: &str, role: &str, groups: &[&str]) -> CreateAccountRequest {
+    CreateAccountRequest {
+        principal: None,
+        user_name: name.into(),
+        display_name: format!("Konto {name}"),
+        role: role.into(),
+        group_ids: groups.iter().map(|&g| g.into()).collect(),
+    }
+}
+
+fn change(id: &str) -> UpdateAccountRequest {
+    UpdateAccountRequest {
+        account_id: id.into(),
+        ..UpdateAccountRequest::default()
+    }
+}
+
+fn to_role(id: &str, role: &str) -> UpdateAccountRequest {
+    UpdateAccountRequest {
+        role: Some(role.into()),
+        ..change(id)
+    }
+}
+
+fn to_status(id: &str, status: &str) -> UpdateAccountRequest {
+    UpdateAccountRequest {
+        status: Some(status.into()),
+        ..change(id)
+    }
+}
+
+fn to_groups(id: &str, groups: &[&str]) -> UpdateAccountRequest {
+    UpdateAccountRequest {
+        groups: Some(GroupSelection {
+            group_ids: groups.iter().map(|&g| g.into()).collect(),
+        }),
+        ..change(id)
+    }
+}
+
+fn token_of(url: &str) -> &str {
+    url.strip_prefix("http://localhost:4200/setup#token=")
+        .unwrap()
+}
+
+impl World {
+    async fn create(&self, admin: &Kind, name: &str, role: &str) -> CreateAccountResponse {
+        self.accounts()
+            .create(admin, &new_account(name, role, &[]))
+            .await
+            .unwrap()
+    }
+
+    /// Öffnet den Link und richtet den Passkey `key` ein.
+    async fn use_link(&self, url: &str, key: u8) -> Result<SignedIn, AuthError> {
+        let ceremony = self.auth.start_setup(token_of(url)).await?;
+        self.auth
+            .finish_setup(ceremony.id, answer(&ceremony, key, 1))
+            .await
+    }
+
+    async fn member(&self, admin: &Kind, name: &str, role: &str, key: u8) -> Member {
+        let created = self.create(admin, name, role).await;
+        let url = created.setup_link.unwrap().url;
+        Member {
+            id: created.account.unwrap().id,
+            session: self.use_link(&url, key).await.unwrap(),
+        }
+    }
+
+    /// Alles, was eine abgewiesene Änderung nicht anfassen darf.
+    async fn state(&mut self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT a::text FROM iam.accounts a UNION ALL SELECT g::text FROM iam.groups g
+             UNION ALL SELECT m::text FROM iam.group_members m
+             UNION ALL SELECT l::text FROM iam.setup_links l
+             UNION ALL SELECT s.id::text FROM iam.sessions s ORDER BY 1",
+        )
+        .fetch_all(&mut self.owner)
+        .await
+        .unwrap()
+    }
+
+    /// Leert die Outbox und nennt, was darin stand: Art, handelndes und betroffenes Konto,
+    /// Gruppe, neuer Wert und Request-ID.
+    async fn details(&mut self) -> Vec<Details> {
+        let events = self.listed().await.events;
+        self.sql("DELETE FROM iam.audit_outbox").await;
+        events
+            .into_iter()
+            .map(|e| Details {
+                kind: e.kind(),
+                actor: e.account_id,
+                target: e.target_account_id,
+                group: e.group_id,
+                value: e.new_value,
+                request: e.request_id,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Details {
+    kind: AuditEventKind,
+    actor: String,
+    target: Option<String>,
+    group: Option<String>,
+    value: Option<String>,
+    request: Option<String>,
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_new_account_gets_a_link_role_and_groups() {
+    use AuditEventKind::{AccountCreated, GroupCreated, GroupMemberAdded};
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let actor = session.account.id.to_string();
+    let accounts = w.accounts();
+    w.details().await;
+
+    let (request, group) = requested(accounts.create_group(&admin, "Familie")).await;
+    let group = group.unwrap().id;
+    let event =
+        |kind, target: Option<&String>, group: Option<&String>, value: Option<&str>, id| Details {
+            kind,
+            actor: actor.clone(),
+            target: target.cloned(),
+            group: group.cloned(),
+            value: value.map(Into::into),
+            request: Some(Uuid::to_string(&id)),
+        };
+    assert_eq!(
+        w.details().await,
+        [event(GroupCreated, None, Some(&group), None, request)]
+    );
+
+    // Eine doppelt genannte Gruppe zählt einmal.
+    let wanted = new_account("eva", "editor", &[&group, &group]);
+    let (request, created) = requested(accounts.create(&admin, &wanted)).await;
+    let created = created.unwrap();
+    let (account, link) = (created.account.unwrap(), created.setup_link.unwrap());
+    assert_eq!(
+        [
+            &account.user_name,
+            &account.display_name,
+            &account.status,
+            &account.role
+        ],
+        ["eva", "Konto eva", "active", "editor"]
+    );
+    assert_eq!(
+        (&account.group_ids, account.has_passkey),
+        (&vec![group.clone()], false)
+    );
+    assert_eq!(
+        w.details().await,
+        [
+            event(
+                AccountCreated,
+                Some(&account.id),
+                None,
+                Some("editor"),
+                request
+            ),
+            event(
+                GroupMemberAdded,
+                Some(&account.id),
+                Some(&group),
+                None,
+                request
+            ),
+        ]
+    );
+    let expires =
+        "SELECT (extract(epoch FROM max(expires_at)) * 1000000)::bigint FROM iam.setup_links";
+    assert_eq!(w.count(expires).await, link.expires_at_micros);
+    let lifetime =
+        "SELECT count(*) FROM iam.setup_links WHERE expires_at = created_at + interval '24 hours'";
+    assert_eq!(w.count(lifetime).await, 2);
+    // Nur der Hash steht in der Datenbank.
+    assert!(!w.state().await.concat().contains(token_of(&link.url)));
+
+    let eva = w.use_link(&link.url, 2).await.unwrap();
+    assert_eq!(eva.account.id.to_string(), account.id);
+    assert_eq!(eva.account.role, Some(Role::Editor));
+    let Kind::User(user) = w.principal(&eva).await else {
+        panic!("kein Konto");
+    };
+    assert_eq!(user.group_ids, [group]);
+    assert_error!(w.use_link(&link.url, 3).await, AuthError::LinkInvalid);
+    assert!(w.log_in(2, 2).await.is_ok());
+    let listed = w.list(&session).await.unwrap();
+    assert!(listed.accounts.iter().all(|a| a.has_passkey));
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn taken_names_and_invalid_input_change_nothing() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    w.create(&admin, "eva", "viewer").await;
+    accounts.create_group(&admin, "Müller").await.unwrap();
+    w.details().await;
+    let before = w.state().await;
+
+    let eva = new_account("eva", "viewer", &[]);
+    let taken = accounts.create(&admin, &eva);
+    assert_error!(taken.await, AuthError::UserNameTaken);
+    // Groß, klein und zusammengesetzt ist derselbe Name.
+    for name in ["Müller", "MÜLLER", "mu\u{308}ller"] {
+        assert_error!(
+            accounts.create_group(&admin, name).await,
+            AuthError::GroupNameTaken
+        );
+    }
+    for name in ["", " Familie", "a\nb", &"a".repeat(101)] {
+        assert_error!(
+            accounts.create_group(&admin, name).await,
+            AuthError::Invalid
+        );
+    }
+    let unknown = Uuid::now_v7().to_string();
+    let valid = || new_account("ben", "viewer", &[]);
+    let mut nameless = valid();
+    nameless.display_name = " ".into();
+    for request in [
+        new_account("", "viewer", &[]),
+        new_account("Ben", "viewer", &[]),
+        new_account("ben", "root", &[]),
+        new_account("ben", "", &[]),
+        new_account("ben", "viewer", &[&unknown]),
+        new_account("ben", "viewer", &["x"]),
+        nameless,
+    ] {
+        assert_error!(accounts.create(&admin, &request).await, AuthError::Invalid);
+    }
+    let id = session.account.id.to_string();
+    for request in [
+        change(&id),
+        to_role(&id, "root"),
+        to_status(&id, "gone"),
+        to_groups(&id, &[&unknown]),
+    ] {
+        assert_error!(accounts.update(&admin, &request).await, AuthError::Invalid);
+    }
+    for id in [unknown.as_str(), "x", ""] {
+        assert_error!(
+            accounts.update(&admin, &to_role(id, "admin")).await,
+            AuthError::AccountNotFound
+        );
+        assert_error!(
+            accounts.renew_link(&admin, id).await,
+            AuthError::AccountNotFound
+        );
+    }
+    assert_eq!(w.state().await, before);
+    assert_eq!(w.details().await, []);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn groups_are_listed_by_name_in_pages() {
+    let w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    for name in ["beta", "Alpha", "Gamma"] {
+        accounts.create_group(&admin, name).await.unwrap();
+    }
+    for (limit, offset, expected) in [
+        (100, 0, &["Alpha", "beta", "Gamma"][..]),
+        (1, 1, &["beta"]),
+        (1, 3, &[]),
+    ] {
+        let page = accounts.groups(&admin, limit, offset).await.unwrap();
+        let names: Vec<&str> = page.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!((names.as_slice(), page.total), (expected, 3));
+    }
+    for limit in [0, 101] {
+        assert_error!(accounts.groups(&admin, limit, 0).await, AuthError::Rejected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_change_is_complete_and_repeating_it_is_no_event() {
+    use AuditEventKind::{GroupMemberAdded, GroupMemberRemoved, RoleChanged, StatusChanged};
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    let a = accounts.create_group(&admin, "A").await.unwrap().id;
+    let b = accounts.create_group(&admin, "B").await.unwrap().id;
+    let eva = w.member(&admin, "eva", "viewer", 2).await;
+    accounts
+        .update(&admin, &to_groups(&eva.id, &[&a]))
+        .await
+        .unwrap();
+    w.details().await;
+
+    let request = UpdateAccountRequest {
+        role: Some("editor".into()),
+        status: Some("locked".into()),
+        ..to_groups(&eva.id, &[&b])
+    };
+    let (id, changed) = requested(accounts.update(&admin, &request)).await;
+    let account = changed.unwrap().account.unwrap();
+    assert_eq!([&account.role, &account.status], ["editor", "locked"]);
+    assert_eq!(
+        (&account.group_ids, account.has_passkey),
+        (&vec![b.clone()], true)
+    );
+    let events = w.details().await;
+    let seen: Vec<_> = events
+        .iter()
+        .map(|e| (e.kind, e.group.as_deref(), e.value.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (RoleChanged, None, Some("editor")),
+            (StatusChanged, None, Some("locked")),
+            (GroupMemberAdded, Some(b.as_str()), None),
+            (GroupMemberRemoved, Some(a.as_str()), None),
+        ]
+    );
+    for event in events {
+        assert_eq!(event.actor, session.account.id.to_string());
+        assert_eq!(event.target.as_deref(), Some(eva.id.as_str()));
+        assert_eq!(event.request, Some(id.to_string()));
+    }
+
+    let again = accounts.update(&admin, &request).await.unwrap();
+    assert_eq!(again.account, Some(account));
+    // Auch am eigenen Konto ist ein unveränderter Wert keine Änderung, Gruppen sind frei.
+    let own = UpdateAccountRequest {
+        role: Some("admin".into()),
+        status: Some("active".into()),
+        ..change(&session.account.id.to_string())
+    };
+    accounts.update(&admin, &own).await.unwrap();
+    assert_eq!(w.details().await, []);
+    accounts
+        .update(&admin, &to_groups(&own.account_id, &[&a]))
+        .await
+        .unwrap();
+    assert_eq!(w.details().await.len(), 1);
+
+    // Ein ungültiges Feld lässt auch die gültigen fallen.
+    let before = w.state().await;
+    let mixed = UpdateAccountRequest {
+        role: Some("viewer".into()),
+        ..to_groups(&eva.id, &[&Uuid::now_v7().to_string()])
+    };
+    assert_error!(accounts.update(&admin, &mixed).await, AuthError::Invalid);
+    let mixed = UpdateAccountRequest {
+        status: Some("locked".into()),
+        ..to_groups(&own.account_id, &[&b])
+    };
+    assert_error!(
+        accounts.update(&admin, &mixed).await,
+        AuthError::ChangeNotAllowed
+    );
+    assert_eq!(w.state().await, before);
+    assert_eq!(w.details().await, []);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_locked_account_is_out_and_stays_out() {
+    let w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    let eva = w.member(&admin, "eva", "viewer", 2).await;
+    let mut counter = 1;
+    for status in ["locked", "disabled"] {
+        counter += 1;
+        let current = w.log_in(2, counter).await.unwrap();
+        assert!(w.resolves(&current).await);
+        accounts
+            .update(&admin, &to_status(&eva.id, status))
+            .await
+            .unwrap();
+        assert!(!w.resolves(&current).await);
+        counter += 1;
+        assert_error!(w.log_in(2, counter).await, AuthError::Rejected);
+        accounts
+            .update(&admin, &to_status(&eva.id, "active"))
+            .await
+            .unwrap();
+        assert!(!w.resolves(&current).await, "{status}");
+        assert!(!w.resolves(&eva.session).await, "{status}");
+        assert!(w.resolves(&session).await, "nur das betroffene Konto");
+    }
+    assert!(w.log_in(2, counter).await.is_ok());
+
+    // Auch ein offener Link endet, und zwar endgültig.
+    for status in ["locked", "disabled"] {
+        let created = w.create(&admin, status, "viewer").await;
+        let (id, url) = (created.account.unwrap().id, created.setup_link.unwrap().url);
+        let begun = w.auth.start_setup(token_of(&url)).await.unwrap();
+        accounts
+            .update(&admin, &to_status(&id, status))
+            .await
+            .unwrap();
+        assert_error!(w.use_link(&url, 3).await, AuthError::LinkInvalid);
+        accounts
+            .update(&admin, &to_status(&id, "active"))
+            .await
+            .unwrap();
+        assert_error!(w.use_link(&url, 3).await, AuthError::LinkInvalid);
+        let finished = w.auth.finish_setup(begun.id, answer(&begun, 3, 1));
+        assert_error!(finished.await, AuthError::Rejected);
+    }
+}
+
+/// Anmeldung und Sperre gleichzeitig: Keine Session überlebt, auch nicht das Aktivieren.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_login_never_outruns_the_lock() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    let eva = w.member(&admin, "eva", "viewer", 2).await;
+    let left = "SELECT count(*) FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
+                WHERE a.user_name = 'eva'";
+    let lock = to_status(&eva.id, "locked");
+    for counter in 2..12 {
+        let (_, locked) = tokio::join!(w.log_in(2, counter), accounts.update(&admin, &lock));
+        locked.unwrap();
+        assert_eq!(w.count(left).await, 0);
+        accounts
+            .update(&admin, &to_status(&eva.id, "active"))
+            .await
+            .unwrap();
+        assert_eq!(w.count(left).await, 0);
+    }
+
+    // Gezielt: Die Anmeldung hat ihre Session schon eingefügt und hält vor dem Ereignis an.
+    // Ohne gemeinsame Sperre des Kontos sähe das Löschen sie noch nicht.
+    w.sql("BEGIN").await;
+    w.sql("LOCK TABLE iam.audit_outbox").await;
+    let pool = w.app.clone();
+    // Nicht nach der Uhr, sondern sobald so viele Verbindungen wirklich warten.
+    let blocked = async |count: i64| {
+        let waiting = "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+             WHERE NOT l.granted AND a.usename = 'iam_app' AND a.datname = current_database()";
+        for _ in 0..400 {
+            let found: i64 = sqlx::query_scalar(waiting).fetch_one(&pool).await.unwrap();
+            if found >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("es warten keine {count} Verbindungen");
+    };
+    let later = async {
+        blocked(1).await;
+        accounts.update(&admin, &lock).await
+    };
+    let release = async {
+        blocked(2).await;
+        w.owner.execute("COMMIT").await.unwrap();
+    };
+    let auth = w.auth.clone();
+    let login = async {
+        let ceremony = auth.start_login().await.unwrap();
+        let answer = answer(&ceremony, 2, 20);
+        auth.finish_login(ceremony.id, answer).await
+    };
+    let (login, locked, ()) = tokio::join!(login, later, release);
+    assert!(login.is_ok(), "die Anmeldung kam zuerst");
+    locked.unwrap();
+    assert_eq!(w.count(left).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn forbidden_changes_change_nothing() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let first = w.principal(&session).await;
+    let first_id = session.account.id.to_string();
+    let accounts = w.accounts();
+    let second = w.member(&first, "zweiter", "admin", 2).await;
+    let other = w.principal(&second.session).await;
+    let locked = w.create(&first, "zu", "viewer").await.account.unwrap().id;
+    accounts
+        .update(&first, &to_status(&locked, "locked"))
+        .await
+        .unwrap();
+    w.details().await;
+    let before = w.state().await;
+
+    for (actor, request) in [
+        (&other, to_role(&second.id, "viewer")),
+        (&other, to_status(&second.id, "locked")),
+        (&other, to_status(&second.id, "disabled")),
+        (&first, to_role(&first_id, "editor")),
+        (&first, to_status(&first_id, "disabled")),
+        // Den ersten Admin stuft auch kein anderer herab.
+        (&other, to_role(&first_id, "editor")),
+        (&other, to_role(&first_id, "viewer")),
+    ] {
+        assert_error!(
+            accounts.update(actor, &request).await,
+            AuthError::ChangeNotAllowed
+        );
+    }
+    // Mit Passkey oder gesperrt gibt es keinen neuen Link.
+    for id in [&second.id, &locked] {
+        assert_error!(
+            accounts.renew_link(&first, id).await,
+            AuthError::ChangeNotAllowed
+        );
+    }
+    assert_eq!(w.state().await, before);
+    assert_eq!(w.details().await, []);
+
+    // Sperren darf ihn ein anderer Admin, und zurückholen auch.
+    accounts
+        .update(&other, &to_status(&first_id, "locked"))
+        .await
+        .unwrap();
+    assert!(!w.resolves(&session).await);
+    assert_error!(
+        bootstrap::run(&w.app, "admin").await,
+        BootstrapError::AlreadySetUp
+    );
+    accounts
+        .update(&other, &to_status(&first_id, "active"))
+        .await
+        .unwrap();
+    assert!(w.log_in(1, 2).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_locked_first_admin_gets_no_link() {
+    let mut w = world().await;
+    w.bootstrap().await;
+    w.sql("UPDATE iam.accounts SET status = 'locked'").await;
+    let before = w.state().await;
+    assert_error!(
+        bootstrap::run(&w.app, "admin").await,
+        BootstrapError::NotActive
+    );
+    assert_eq!(w.state().await, before);
+}
+
+/// Der Principal beider ist schon aufgelöst; es zählt trotzdem der Stand unter der Sperre.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn of_two_admins_against_each_other_one_wins() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let first = w.principal(&session).await;
+    let accounts = w.accounts();
+    let (a, b) = (
+        w.member(&first, "a", "admin", 2).await,
+        w.member(&first, "b", "admin", 3).await,
+    );
+    let (as_a, as_b) = (w.principal(&a.session).await, w.principal(&b.session).await);
+    for _ in 0..10 {
+        w.details().await;
+        let (on_b, on_a) = (to_status(&b.id, "locked"), to_status(&a.id, "locked"));
+        let (x, y) = tokio::join!(accounts.update(&as_a, &on_b), accounts.update(&as_b, &on_a));
+        assert_eq!(u8::from(x.is_ok()) + u8::from(y.is_ok()), 1);
+        assert_error!(if x.is_ok() { y } else { x }, AuthError::Unauthenticated);
+        assert_eq!(w.details().await.len(), 1);
+        w.sql("UPDATE iam.accounts SET status = 'active'").await;
+
+        // Gegenseitig herabgestuft: Der Verlierer ist noch aktiv, darf es aber nicht mehr.
+        let (on_b, on_a) = (to_role(&b.id, "viewer"), to_role(&a.id, "viewer"));
+        let (x, y) = tokio::join!(accounts.update(&as_a, &on_b), accounts.update(&as_b, &on_a));
+        assert_eq!(u8::from(x.is_ok()) + u8::from(y.is_ok()), 1);
+        assert_error!(if x.is_ok() { y } else { x }, AuthError::Denied(_));
+        let kinds: Vec<_> = w.details().await.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [AuditEventKind::RoleChanged, AuditEventKind::ActionDenied]
+        );
+        w.sql("UPDATE iam.accounts SET role = 'admin'").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_new_link_replaces_the_old_one() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    let created = w.create(&admin, "eva", "viewer").await;
+    let (id, old) = (created.account.unwrap().id, created.setup_link.unwrap().url);
+    let begun = w.auth.start_setup(token_of(&old)).await.unwrap();
+    w.details().await;
+
+    let (request, renewed) = requested(accounts.renew_link(&admin, &id)).await;
+    let new = renewed.unwrap().url;
+    assert_eq!(
+        w.details().await,
+        [Details {
+            kind: AuditEventKind::SetupLinkIssued,
+            actor: session.account.id.to_string(),
+            target: Some(id.clone()),
+            group: None,
+            value: None,
+            request: Some(request.to_string()),
+        }]
+    );
+    assert_error!(w.use_link(&old, 2).await, AuthError::LinkInvalid);
+    let finished = w.auth.finish_setup(begun.id, answer(&begun, 2, 1));
+    assert_error!(finished.await, AuthError::Rejected);
+    assert!(w.use_link(&new, 2).await.is_ok());
+
+    // Auch nach Ablauf des Links, denn dafür gibt es ihn.
+    let late = w.create(&admin, "spaet", "viewer").await;
+    w.sql("UPDATE iam.setup_links SET expires_at = now() WHERE used_at IS NULL")
+        .await;
+    let url = late.setup_link.unwrap().url;
+    assert_error!(w.use_link(&url, 3).await, AuthError::LinkInvalid);
+    let id = late.account.unwrap().id;
+    let url = accounts.renew_link(&admin, &id).await.unwrap().url;
+    assert!(w.use_link(&url, 3).await.is_ok());
+}
+
+/// Jede ändernde Methode verlangt `user.manage`; je Versuch genau ein Eintrag.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn without_the_permission_nothing_changes() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    for (role, key) in [("viewer", 2), ("editor", 3)] {
+        let member = w.member(&admin, role, role, key).await;
+        let principal = w.principal(&member.session).await;
+        let id = session.account.id.to_string();
+        w.details().await;
+        let before = w.state().await;
+        // Auch Unlesbares ist zuerst eine fehlende Berechtigung.
+        let invalid = new_account("", "", &[]);
+        let refused = [
+            (
+                accounts.create(&principal, &invalid).await.map(drop),
+                Permission::UserManage,
+            ),
+            (
+                accounts
+                    .update(&principal, &to_status(&id, "locked"))
+                    .await
+                    .map(drop),
+                Permission::UserManage,
+            ),
+            (
+                accounts.renew_link(&principal, &id).await.map(drop),
+                Permission::UserManage,
+            ),
+            (
+                accounts.create_group(&principal, "Familie").await.map(drop),
+                Permission::UserManage,
+            ),
+            (
+                accounts.groups(&principal, 50, 0).await.map(drop),
+                Permission::UserRead,
+            ),
+        ];
+        let events = w.listed().await.events;
+        assert_eq!(events.len(), refused.len());
+        for ((result, permission), event) in refused.into_iter().zip(events) {
+            assert_error!(result, AuthError::Denied(_));
+            assert_eq!(event.kind(), AuditEventKind::ActionDenied);
+            assert_eq!(event.permission.as_deref(), Some(permission.as_str()));
+            assert_eq!(event.account_id, member.id);
+        }
+        assert_eq!(w.state().await, before);
+    }
+}
+
+/// Lässt sich das Ereignis nicht vormerken, gilt auch die Änderung am Konto nicht.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn an_account_change_without_its_event_does_not_happen() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let accounts = w.accounts();
+    let eva = w.create(&admin, "eva", "viewer").await.account.unwrap().id;
+    let before = w.state().await;
+    w.sql("REVOKE INSERT (target_account_id) ON iam.audit_outbox FROM iam_app")
+        .await;
+    for request in [to_role(&eva, "editor"), to_status(&eva, "locked")] {
+        assert_error!(
+            accounts.update(&admin, &request).await,
+            AuthError::Database(_)
+        );
+    }
+    let ben = new_account("ben", "viewer", &[]);
+    let create = accounts.create(&admin, &ben);
+    assert_error!(create.await, AuthError::Database(_));
+    assert_error!(
+        accounts.renew_link(&admin, &eva).await,
+        AuthError::Database(_)
+    );
+    assert_error!(
+        accounts.create_group(&admin, "Familie").await,
+        AuthError::Database(_)
+    );
+    assert_eq!(w.state().await, before);
+}
+
+/// Die Datenbank nimmt nur vollständige Ereignisse und bekannte Werte an.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn incomplete_account_events_are_refused() {
+    let mut w = world().await;
+    for sql in [
+        "INSERT INTO iam.audit_outbox (kind, account_id, new_value)
+         VALUES ('role_changed', uuidv7(), 'viewer')",
+        "INSERT INTO iam.audit_outbox (kind, account_id, target_account_id)
+         VALUES ('role_changed', uuidv7(), uuidv7())",
+        "INSERT INTO iam.audit_outbox (kind, account_id, target_account_id, new_value)
+         VALUES ('status_changed', uuidv7(), uuidv7(), 'Eva')",
+        "INSERT INTO iam.audit_outbox (kind, account_id, new_value)
+         VALUES ('signed_in', uuidv7(), 'viewer')",
+        "INSERT INTO iam.audit_outbox (kind, account_id, target_account_id)
+         VALUES ('group_member_added', uuidv7(), uuidv7())",
+        "INSERT INTO iam.audit_outbox (kind, account_id) VALUES ('group_created', uuidv7())",
+        "INSERT INTO iam.audit_outbox (kind, account_id) VALUES ('erfunden', uuidv7())",
+    ] {
+        let error = w.owner.execute(sql).await.unwrap_err();
+        let code = error.as_database_error().and_then(|e| e.code());
+        assert_eq!(code.as_deref(), Some("23514"), "{sql}");
+    }
 }

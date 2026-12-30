@@ -1,11 +1,13 @@
 //! Legt den ersten Admin an oder gibt ihm einen neuen Einrichtungslink (Epic R1).
 
-use service_core::contracts::Role;
+use service_core::contracts::{AccountStatus, Role};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::audit::{self, Event};
-use crate::token::{RandomError, Token};
+use crate::auth::AuthError;
+use crate::link;
+use crate::token::Token;
 
 /// Sperrt parallele Bootstraps, solange es noch kein Konto gibt.
 const BOOTSTRAP_LOCK: i64 = 0x666c_6167_6d65_0001;
@@ -14,12 +16,14 @@ const BOOTSTRAP_LOCK: i64 = 0x666c_6167_6d65_0001;
 pub enum BootstrapError {
     #[error("Der erste Admin hat schon einen Passkey. Es wurde nichts geändert.")]
     AlreadySetUp,
+    #[error("Der erste Admin ist gesperrt oder deaktiviert. Es wurde nichts geändert.")]
+    NotActive,
     #[error("Benutzername ungültig: 1 bis 64 Zeichen aus a-z, 0-9, Punkt, _ und -")]
     UserName,
     #[error("Datenbankfehler")]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
-    Random(#[from] RandomError),
+    Link(#[from] AuthError),
 }
 
 pub struct Bootstrap {
@@ -28,15 +32,16 @@ pub struct Bootstrap {
     pub link_token: Token,
 }
 
-fn valid_user_name(name: &str) -> bool {
+pub(crate) fn valid_user_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-/// Ordnet Änderungen an Links und Passkeys eines Kontos nacheinander, damit
-/// Bootstrap und Einrichtung sich nicht überholen. Gilt bis zum Ende der Transaktion.
+/// Ordnet Änderungen an Rolle, Status, Links, Passkeys und neue Sessions eines Kontos
+/// nacheinander, damit etwa Anmeldung und Sperre sich nicht überholen. Wer mehrere Konten
+/// braucht, sperrt sie nach ID sortiert. Gilt bis zum Ende der Transaktion.
 pub(crate) async fn lock_account(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
@@ -76,30 +81,18 @@ pub async fn run(pool: &PgPool, user_name: &str) -> Result<Bootstrap, BootstrapE
         }
     };
     lock_account(&mut tx, account).await?;
-    let has_passkey: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM iam.passkeys WHERE account_id = $1)")
-            .bind(account)
-            .fetch_one(&mut *tx)
-            .await?;
-    if has_passkey {
+    if link::has_passkey(&mut tx, account).await? {
         return Err(BootstrapError::AlreadySetUp);
     }
-    sqlx::query(
-        "UPDATE iam.setup_links SET revoked_at = now()
-         WHERE account_id = $1 AND used_at IS NULL AND revoked_at IS NULL",
-    )
-    .bind(account)
-    .execute(&mut *tx)
-    .await?;
-    let link_token = Token::random()?;
-    sqlx::query(
-        "INSERT INTO iam.setup_links (account_id, token_hash, expires_at)
-         VALUES ($1, $2, now() + interval '24 hours')",
-    )
-    .bind(account)
-    .bind(link_token.hash())
-    .execute(&mut *tx)
-    .await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM iam.accounts WHERE id = $1")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Der Link gälte erst nach dem Aktivieren, und das macht offene Links nicht ungültig.
+    if status != AccountStatus::Active.as_str() {
+        return Err(BootstrapError::NotActive);
+    }
+    let link_token = link::issue(&mut tx, account).await?.token;
     audit::record(&mut tx, Event::Bootstrap, account).await?;
     tx.commit().await?;
     Ok(Bootstrap {
