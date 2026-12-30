@@ -1,5 +1,6 @@
 //! Legt den ersten Admin an oder gibt ihm einen neuen Einrichtungslink (Epic R1).
 
+use service_core::contracts::Role;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -65,10 +66,11 @@ pub async fn run(pool: &PgPool, user_name: &str) -> Result<Bootstrap, BootstrapE
         Some(found) => found,
         None => {
             sqlx::query_as(
-                "INSERT INTO iam.accounts (user_name, display_name, is_bootstrap_admin)
-                 VALUES ($1, $1, true) RETURNING id, user_name",
+                "INSERT INTO iam.accounts (user_name, display_name, is_bootstrap_admin, role)
+                 VALUES ($1, $1, true, $2) RETURNING id, user_name",
             )
             .bind(user_name)
+            .bind(Role::Admin.as_str())
             .fetch_one(&mut *tx)
             .await?
         }
