@@ -2,15 +2,25 @@
 
 Teil von [FlagMe - The Geo Gallery](https://github.com/Zheng-Bote/flag-me_gallery).
 
-Identität und Zugriff. Konten, Rollen, Gruppen, Passkeys, Einrichtungslinks und Sessions; die Prüfung der Passkeys übernimmt `flagme-webauthn`.
+Identität und Zugriff. Konten, Rollen, Gruppen, Passkeys, TOTP, Einrichtungslinks und Sessions; die Prüfung der Passkeys übernimmt `flagme-webauthn`.
 
 - `flagme-iam <einstellungen.json>` läuft mit der Rolle `iam_app` und meldet über gRPC Health zwei Einträge: gesamt und `db`. Er führt nie Migrationen aus.
 - `flagme-iam-migrate <einstellungen.json>` läuft als eigener Schritt mit der Rolle `iam_owner`.
 - `flagme-iam-bootstrap <einstellungen.json> <benutzername>` legt den ersten Admin an und gibt seinen Einrichtungslink aus.
 
-Bootstrap, Passkey-Einrichtung, Anmeldung, Abmeldung und jede Änderung an Konten und Gruppen merken in derselben Transaktion ein Audit-Ereignis in `iam.audit_outbox` vor. Die api holt es über `AuditService` ab und quittiert; Quittiertes wird sofort gelöscht.
+Bootstrap, Einrichtung von Passkey und TOTP, Anmeldung, Abmeldung und jede Änderung an Konten und Gruppen merken in derselben Transaktion ein Audit-Ereignis in `iam.audit_outbox` vor. Die api holt es über `AuditService` ab und quittiert; Quittiertes wird sofort gelöscht.
 
 Jedes Konto hat genau eine Rolle; der erste Admin bekommt `admin`, jedes andere ohne Angabe `viewer`. iam liest sie bei jeder Auflösung einer Session neu und liefert im `Principal` nur ihre Berechtigungen und die Gruppen des Kontos; die Zuordnung steht in `contracts/permissions/` im Haupt-Repo. `AccountService` prüft die verlangte Berechtigung selbst. Fehlt sie, merkt iam das Ereignis `action_denied` mit dem Namen der Berechtigung vor und antwortet erst danach; lässt es sich nicht vormerken, endet der Aufruf als Datenbankfehler.
+
+## TOTP
+
+RFC 6238 mit SHA-1, sechs Stellen und 30 Sekunden, höchstens ein Zeitschritt Abweichung. `src/totp.rs` enthält Einrichtung, Anmeldung und Bremse.
+
+- Einrichten setzt einen Passkey und eine höchstens 10 Minuten alte Anmeldung voraus. Ein neuer Versuch ersetzt den offenen; nach 15 Minuten gilt er nicht mehr und wird gelöscht. Erst ein richtiger Code aktiviert TOTP, ein aktives lässt sich nicht ersetzen.
+- Das Geheimnis steht nur in der Antwort auf `StartTotpSetup`. In `iam.totp` liegt es verschlüsselt mit dem Schlüssel aus `totp_key_file`, gebunden an Tabelle und Konto. Fehlt die Datei oder ist sie für andere lesbar, startet iam nicht; passt der Schlüssel nicht zu einer Zeile, endet die Anmeldung als interner Fehler.
+- Jeder Code zählt je Konto einmal, auch der zum Bestätigen. Danach gelten nur noch spätere.
+- Ab dem fünften Fehlversuch in Folge zählt eine Minute lang kein Code, danach je weiterem Fehlversuch doppelt so lange, höchstens eine Stunde. Währenddessen wird nicht weitergezählt. Nur eine Anmeldung mit TOTP setzt zurück; der Passkey bleibt frei.
+- Jede Abweisung ist `LOGIN_REJECTED`, auch bei unbekanntem Namen, gesperrtem Konto, fehlendem TOTP oder wirkender Bremse.
 
 ## Konten ändern
 

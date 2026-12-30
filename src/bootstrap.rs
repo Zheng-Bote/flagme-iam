@@ -39,7 +39,7 @@ pub(crate) fn valid_user_name(name: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-/// Ordnet Änderungen an Rolle, Status, Links, Passkeys und neue Sessions eines Kontos
+/// Ordnet Änderungen an Rolle, Status, Links, Passkeys, TOTP und neue Sessions eines Kontos
 /// nacheinander, damit etwa Anmeldung und Sperre sich nicht überholen. Wer mehrere Konten
 /// braucht, sperrt sie nach ID sortiert. Gilt bis zum Ende der Transaktion.
 pub(crate) async fn lock_account(

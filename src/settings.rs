@@ -13,6 +13,8 @@ pub struct ServiceSettings {
     pub webauthn_socket: PathBuf,
     /// Adresse der Weboberfläche, Grundlage der Einrichtungslinks.
     pub public_url: String,
+    /// Schlüssel für TOTP-Geheimnisse in der Datenbank, das Secret `iam-key` (AD-26).
+    pub totp_key_file: PathBuf,
     pub default_timeout_ms: Option<DefaultTimeout>,
     pub access: Access,
 }

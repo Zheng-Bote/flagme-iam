@@ -13,7 +13,9 @@ use service_core::contracts::webauthn::v1::{
     StartRegistrationRequest,
 };
 use service_core::db::{self, BeginError, DbError};
+use service_core::secrets::{Key, SecretError};
 use sqlx::{PgPool, Postgres, Transaction};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -33,6 +35,7 @@ macro_rules! session_is_valid {
                AND s.created_at > now() - interval '30 days'"
     };
 }
+pub(crate) use session_is_valid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -54,6 +57,11 @@ pub enum AuthError {
     /// Nie erlaubt oder nicht in diesem Zustand des Kontos.
     #[error("Änderung nicht erlaubt")]
     ChangeNotAllowed,
+    /// Beim Bestätigen; TOTP gilt weiter nicht.
+    #[error("TOTP-Code falsch")]
+    TotpCodeInvalid,
+    #[error("Anmeldung zu alt")]
+    LoginTooOld,
     #[error(transparent)]
     Denied(#[from] Denied),
     #[error("Zeit des Aufrufs abgelaufen")]
@@ -64,6 +72,11 @@ pub enum AuthError {
     Webauthn(tonic::Code),
     #[error(transparent)]
     Random(#[from] RandomError),
+    /// Falscher Schlüssel, vertauschte oder veränderte Zeile.
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+    #[error("mit diesem TOTP-Geheimnis lässt sich nicht rechnen")]
+    TotpUnusable,
 }
 
 impl AuthError {
@@ -126,6 +139,8 @@ pub struct Account {
     /// `None`, wenn dieser Stand die Rolle nicht kennt; dann ist nichts erlaubt (AD-10).
     pub role: Option<Role>,
     pub groups: Vec<Uuid>,
+    /// Nur ein bestätigtes TOTP zählt.
+    pub has_totp: bool,
 }
 
 pub struct SignedIn {
@@ -135,8 +150,10 @@ pub struct SignedIn {
 
 #[derive(Clone)]
 pub struct Auth {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     webauthn: WebauthnServiceClient<Channel>,
+    /// Nur für TOTP-Geheimnisse, getrennt vom Schlüssel der Geheimnisdatei (AD-26).
+    pub(crate) totp_key: Arc<Key>,
 }
 
 /// Nur die Kennung des Passkeys; den Rest prüft webauthn.
@@ -154,16 +171,18 @@ fn credential_id(response_json: &str) -> Option<Vec<u8>> {
 /// Jede neue Session ist eine Anmeldung und steht als solche im Audit-Log. Verlangt vorher
 /// `lock_account` und danach die Prüfung des Status: Sonst überlebte die Session eine
 /// gleichzeitige Sperre.
-async fn open_session(
+pub(crate) async fn open_session(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
 ) -> Result<SignedIn, AuthError> {
     let session = Token::random()?;
-    let (role, groups): (String, Vec<Uuid>) = sqlx::query_as(
+    let (role, groups, has_totp): (String, Vec<Uuid>, bool) = sqlx::query_as(
         "INSERT INTO iam.sessions AS s (account_id, token_hash) VALUES ($1, $2)
          RETURNING (SELECT a.role FROM iam.accounts a WHERE a.id = s.account_id),
                    ARRAY(SELECT m.group_id FROM iam.group_members m
-                         WHERE m.account_id = s.account_id ORDER BY m.group_id)",
+                         WHERE m.account_id = s.account_id ORDER BY m.group_id),
+                   EXISTS (SELECT FROM iam.totp t
+                           WHERE t.account_id = s.account_id AND t.confirmed_at IS NOT NULL)",
     )
     .bind(account)
     .bind(session.hash())
@@ -175,6 +194,7 @@ async fn open_session(
             id: account,
             role: Role::from_name(&role),
             groups,
+            has_totp,
         },
         session,
     })
@@ -182,10 +202,11 @@ async fn open_session(
 
 impl Auth {
     #[must_use]
-    pub fn new(pool: PgPool, webauthn: Channel) -> Self {
+    pub fn new(pool: PgPool, webauthn: Channel, totp_key: Key) -> Self {
         Self {
             pool,
             webauthn: WebauthnServiceClient::new(webauthn),
+            totp_key: Arc::new(totp_key),
         }
     }
 
@@ -402,20 +423,22 @@ impl Auth {
     pub async fn resolve_session(&self, token: &str) -> Result<Account, AuthError> {
         let hash = hash_received(token).ok_or(AuthError::Unauthenticated)?;
         let mut tx = db::begin(&self.pool).await?;
-        let (session, id, role, groups, stale): (Uuid, Uuid, String, Vec<Uuid>, bool) =
-            sqlx::query_as(concat!(
-                "SELECT s.id, a.id, a.role,
+        type Found = (Uuid, Uuid, String, Vec<Uuid>, bool, bool);
+        let (session, id, role, groups, has_totp, stale): Found = sqlx::query_as(concat!(
+            "SELECT s.id, a.id, a.role,
                     ARRAY(SELECT m.group_id FROM iam.group_members m
                           WHERE m.account_id = a.id ORDER BY m.group_id),
+                    EXISTS (SELECT FROM iam.totp t
+                            WHERE t.account_id = a.id AND t.confirmed_at IS NOT NULL),
                     s.last_used_at < now() - interval '5 minutes'
              FROM iam.sessions s JOIN iam.accounts a ON a.id = s.account_id
              WHERE s.token_hash = $1 AND ",
-                session_is_valid!()
-            ))
-            .bind(hash)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Unauthenticated)?;
+            session_is_valid!()
+        ))
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AuthError::Unauthenticated)?;
         // Nicht bei jedem Request schreiben; fünf Minuten sind gegen sieben Tage belanglos.
         if stale {
             sqlx::query("UPDATE iam.sessions SET last_used_at = now() WHERE id = $1")
@@ -428,6 +451,7 @@ impl Auth {
             id,
             role: Role::from_name(&role),
             groups,
+            has_totp,
         })
     }
 
@@ -437,6 +461,12 @@ impl Auth {
         sqlx::query("DELETE FROM iam.ceremonies WHERE expires_at <= now()")
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM iam.totp
+             WHERE confirmed_at IS NULL AND created_at <= now() - interval '15 minutes'",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "DELETE FROM iam.sessions WHERE id IN (
                  SELECT id FROM iam.sessions

@@ -12,6 +12,7 @@ use service_core::contracts::iam::v1::account_service_server::AccountServiceServ
 use service_core::contracts::iam::v1::audit_service_server::AuditServiceServer;
 use service_core::contracts::iam::v1::auth_service_server::AuthServiceServer;
 use service_core::health::{Serving, health_reporter};
+use service_core::secrets::Key;
 use service_core::{db, listen, logging, server, settings, shutdown};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
@@ -31,7 +32,9 @@ async fn run() -> anyhow::Result<()> {
 
     let setup_page = SetupPage::new(&settings.public_url).context("public_url")?;
     let pool = db::pool(options);
-    let auth = Auth::new(pool.clone(), channel(settings.webauthn_socket, SERVICE));
+    let totp_key = Key::read(&settings.totp_key_file).context("totp_key_file")?;
+    let webauthn = channel(settings.webauthn_socket, SERVICE);
+    let auth = Auth::new(pool.clone(), webauthn, totp_key);
 
     let calls = server::layer(access::IAM, settings.default_timeout_ms).context("Aufrufer")?;
     let (reporter, health) = health_reporter();

@@ -109,6 +109,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base32"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "022dfe9eb35f19ebbcb51e0b40a5ab759f46ad60cadf7297e0bd085afb50e076"
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,6 +220,12 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "core-foundation"
@@ -378,8 +390,8 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flagme-contracts"
-version = "0.6.0"
-source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.6.0#2d47c3b990110222f2e71b2bfd89e9ec546562f3"
+version = "0.7.0"
+source = "git+https://github.com/Zheng-Bote/flag-me_gallery?tag=contracts-v0.7.0#3c6ee30c979ce8a1c0d7dcf2b14c4328dad5b370"
 dependencies = [
  "prost",
  "tonic",
@@ -388,13 +400,14 @@ dependencies = [
 
 [[package]]
 name = "flagme-iam"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",
  "flagme-service-core",
  "getrandom",
  "native-tls",
+ "qrcodegen",
  "serde",
  "serde_json",
  "sha2",
@@ -404,6 +417,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "totp-rs",
  "tracing",
  "url",
  "uuid",
@@ -412,8 +426,8 @@ dependencies = [
 
 [[package]]
 name = "flagme-service-core"
-version = "0.6.0"
-source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.6.0#ecbbb7c2ab0b82c8c45930492a051291d1435366"
+version = "0.7.0"
+source = "git+https://github.com/Zheng-Bote/flagme-service-core?tag=v0.7.0#7ea24590a81d46aeb6064cb5c3298a040c5df015"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1253,6 +1267,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1919,6 +1939,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "totp-rs"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49d0f9b7aa5def86d3a8d8ba926fe8c1990924dd715d2b5fc54a4aa3788c11c1"
+dependencies = [
+ "base32",
+ "constant_time_eq",
+ "hmac",
+ "percent-encoding",
+ "serde",
+ "sha1",
+ "sha2",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2280,6 +2317,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

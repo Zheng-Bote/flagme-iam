@@ -15,6 +15,7 @@ use flagme_iam::auth::{Account, Auth, AuthError, Ceremony, SignedIn};
 use flagme_iam::bootstrap::{self, Bootstrap, BootstrapError};
 use flagme_iam::link::SetupPage;
 use flagme_iam::service::AuthApi;
+use flagme_iam::totp::TotpSetup;
 use flagme_iam::{SERVICE, migrator, probe};
 use service_core::caller::Denied;
 use service_core::client::channel;
@@ -23,8 +24,8 @@ use service_core::contracts::iam::v1::audit_service_server::AuditService as _;
 use service_core::contracts::iam::v1::auth_service_server::AuthService as _;
 use service_core::contracts::iam::v1::{
     AckEventsRequest, AuditEventKind, CreateAccountRequest, CreateAccountResponse, GroupSelection,
-    ListAccountsResponse, ListEventsRequest, ListEventsResponse, ResolveSessionRequest,
-    UpdateAccountRequest,
+    ListAccountsResponse, ListEventsRequest, ListEventsResponse, LoginWithTotpRequest,
+    ResolveSessionRequest, UpdateAccountRequest,
 };
 use service_core::contracts::webauthn::v1::webauthn_service_server::{
     WebauthnService, WebauthnServiceServer,
@@ -36,11 +37,13 @@ use service_core::contracts::webauthn::v1::{
 };
 use service_core::contracts::{Permission, Role};
 use service_core::db::{self, Access, DbError, TestSettings};
+use service_core::secrets::Key;
 use service_core::{context, settings};
 use sqlx::{Connection as _, Executor as _, PgConnection, PgPool};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
+use totp_rs::{Builder, Secret, Totp};
 use uuid::Uuid;
 
 const DATABASE: &str = "flagme_test";
@@ -158,7 +161,7 @@ async fn world() -> World {
         .unwrap();
     owner
         .execute(
-            "DROP TABLE IF EXISTS iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
+            "DROP TABLE IF EXISTS iam.totp, iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
              iam.setup_links, iam.group_members, iam.groups, iam.accounts, iam._sqlx_migrations",
         )
         .await
@@ -168,6 +171,7 @@ async fn world() -> World {
     let app = db::pool(settings.app.connect_options(SERVICE, "iam-test").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("webauthn.sock");
+    let totp_key = new_key(&dir.path().join("totp-key"));
     let listener = UnixListener::bind(&socket).unwrap();
     let webauthn = tokio::spawn(async move {
         tonic::transport::Server::builder()
@@ -178,11 +182,16 @@ async fn world() -> World {
     });
     World {
         owner,
-        auth: Auth::new(app.clone(), channel(socket, "iam")),
+        auth: Auth::new(app.clone(), channel(socket, "iam"), totp_key),
         app,
         webauthn,
         _dir: dir,
     }
+}
+
+fn new_key(path: &Path) -> Key {
+    Key::create(path, "k1").unwrap();
+    Key::read(path).unwrap()
 }
 
 fn answer(ceremony: &Ceremony, key: u8, counter: u64) -> String {
@@ -613,6 +622,12 @@ async fn the_service_role_changes_only_role_and_status_of_accounts() {
         "UPDATE iam.group_members SET group_id = uuidv7()",
         "DELETE FROM iam.passkeys",
         "UPDATE iam.setup_links SET expires_at = now()",
+        "UPDATE iam.totp SET secret = ''",
+        "UPDATE iam.totp SET key_id = 'x'",
+        "UPDATE iam.totp SET account_id = uuidv7()",
+        "UPDATE iam.totp SET created_at = now()",
+        "INSERT INTO iam.totp (account_id, key_id, secret, confirmed_at, last_step)
+         VALUES (uuidv7(), 'k1', '', now(), 1)",
         "UPDATE iam.audit_outbox SET kind = 'signed_in'",
         "INSERT INTO iam.audit_outbox (kind, account_id, occurred_at)
          VALUES ('signed_in', uuidv7(), now())",
@@ -992,7 +1007,7 @@ async fn only_denials_name_a_permission() {
 async fn the_first_admin_from_before_roles_becomes_admin() {
     let mut w = world().await;
     w.sql(
-        "DROP TABLE iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
+        "DROP TABLE iam.totp, iam.audit_outbox, iam.sessions, iam.ceremonies, iam.passkeys,
          iam.setup_links, iam.group_members, iam.groups, iam.accounts, iam._sqlx_migrations",
     )
     .await;
@@ -1779,5 +1794,546 @@ async fn incomplete_account_events_are_refused() {
         let error = w.owner.execute(sql).await.unwrap_err();
         let code = error.as_database_error().and_then(|e| e.code());
         assert_eq!(code.as_deref(), Some("23514"), "{sql}");
+    }
+}
+
+// TOTP
+
+/// Weit außerhalb jeder erlaubten Abweichung.
+const FAR: i64 = 1_000;
+
+struct App {
+    totp: Totp,
+}
+
+impl App {
+    /// Wie eine Authenticator-App: nur aus dem Text der Antwort.
+    fn scan(setup: &TotpSetup) -> Self {
+        let secret = Secret::try_from_base32(&setup.secret).unwrap();
+        assert_eq!(secret.as_bytes().len(), 20);
+        let totp = Builder::new().with_secret(secret).build().unwrap();
+        Self { totp }
+    }
+
+    /// Code für jetzt oder so viele Zeitschritte später, nach der Uhr der Datenbank.
+    async fn code(&self, w: &mut World, steps: i64) -> String {
+        let now = w
+            .count("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .await;
+        let time = u64::try_from(now + steps * 30).unwrap();
+        self.totp.generate(time).to_string()
+    }
+}
+
+impl World {
+    async fn begin_totp(&self, session: &SignedIn) -> Result<App, AuthError> {
+        let setup = self.auth.start_totp(session.session.expose()).await?;
+        Ok(App::scan(&setup))
+    }
+
+    async fn confirm(&self, session: &SignedIn, code: &str) -> Result<(), AuthError> {
+        self.auth.finish_totp(session.session.expose(), code).await
+    }
+
+    /// Bestätigtes TOTP, dessen aktueller Code wieder frei ist.
+    async fn with_totp(&mut self, session: &SignedIn) -> App {
+        let app = self.begin_totp(session).await.unwrap();
+        let code = app.code(self, 0).await;
+        self.confirm(session, &code).await.unwrap();
+        self.free_codes().await;
+        app
+    }
+
+    /// Als wäre seit dem letzten benutzten Code Zeit vergangen.
+    async fn free_codes(&mut self) {
+        self.sql("UPDATE iam.totp SET last_step = last_step - 10")
+            .await;
+    }
+
+    async fn totp_login(&self, name: &str, code: &str) -> Result<SignedIn, AuthError> {
+        self.auth.login_with_totp(name, code).await
+    }
+
+    async fn failures(&mut self) -> i64 {
+        self.count("SELECT failures::bigint FROM iam.totp").await
+    }
+
+    /// Restdauer der Bremse in Sekunden, 0 ohne Bremse.
+    async fn pause(&mut self) -> i64 {
+        self.count(
+            "SELECT coalesce(ceil(extract(epoch FROM locked_until - clock_timestamp())), 0)::bigint
+             FROM iam.totp",
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn totp_counts_only_once_confirmed() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let app = w.begin_totp(&session).await.unwrap();
+    let code = app.code(&mut w, 0).await;
+    assert!(
+        !w.auth
+            .resolve_session(session.session.expose())
+            .await
+            .unwrap()
+            .has_totp
+    );
+    assert_error!(w.totp_login("admin", &code).await, AuthError::Rejected);
+    // Ein offener Versuch wird dabei nicht gezählt.
+    assert_eq!(w.failures().await, 0);
+
+    let wrong = app.code(&mut w, FAR).await;
+    for wrong in [wrong.as_str(), "", "12345", "abcdef"] {
+        assert_error!(w.confirm(&session, wrong).await, AuthError::TotpCodeInvalid);
+    }
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    let (request, done) = requested(w.confirm(&session, &code)).await;
+    done.unwrap();
+    assert_eq!(
+        w.events().await,
+        [(
+            AuditEventKind::TotpRegistered,
+            session.account.id,
+            Some(request)
+        )]
+    );
+    assert!(
+        w.auth
+            .resolve_session(session.session.expose())
+            .await
+            .unwrap()
+            .has_totp
+    );
+
+    // Der Code der Bestätigung ist verbraucht, der nächste gilt.
+    assert_error!(w.totp_login("admin", &code).await, AuthError::Rejected);
+    let next = app.code(&mut w, 1).await;
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    let (request, signed_in) = requested(w.totp_login("admin", &next)).await;
+    let signed_in = signed_in.unwrap();
+    assert!(signed_in.account.has_totp);
+    assert!(w.resolves(&signed_in).await);
+    assert_eq!(
+        w.events().await,
+        [(AuditEventKind::SignedIn, session.account.id, Some(request))]
+    );
+    // Auch ein älterer, noch gültiger Code zählt danach nicht mehr.
+    for used in [&code, &next] {
+        assert_error!(w.totp_login("admin", used).await, AuthError::Rejected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_new_attempt_replaces_the_open_one() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let first = w.begin_totp(&session).await.unwrap();
+    let second = w.begin_totp(&session).await.unwrap();
+    assert_eq!(w.count("SELECT count(*) FROM iam.totp").await, 1);
+    let code = first.code(&mut w, 0).await;
+    assert_error!(w.confirm(&session, &code).await, AuthError::TotpCodeInvalid);
+    let code = second.code(&mut w, 0).await;
+    w.confirm(&session, &code).await.unwrap();
+
+    // Ein aktives TOTP ersetzt niemand, auch nicht mit einem gültigen Code.
+    let before: String = sqlx::query_scalar("SELECT t::text FROM iam.totp t")
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+    let next = second.code(&mut w, 1).await;
+    assert_error!(w.begin_totp(&session).await, AuthError::ChangeNotAllowed);
+    assert_error!(
+        w.confirm(&session, &next).await,
+        AuthError::ChangeNotAllowed
+    );
+    let after: String = sqlx::query_scalar("SELECT t::text FROM iam.totp t")
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn open_attempts_end_after_fifteen_minutes() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    assert_error!(
+        w.confirm(&session, "123456").await,
+        AuthError::ChangeNotAllowed
+    );
+    let app = w.begin_totp(&session).await.unwrap();
+    w.sql("UPDATE iam.totp SET created_at = now() - interval '14 minutes'")
+        .await;
+    w.auth.purge().await.unwrap();
+    assert_eq!(w.count("SELECT count(*) FROM iam.totp").await, 1);
+    w.sql("UPDATE iam.totp SET created_at = now() - interval '15 minutes'")
+        .await;
+    let code = app.code(&mut w, 0).await;
+    assert_error!(
+        w.confirm(&session, &code).await,
+        AuthError::ChangeNotAllowed
+    );
+    w.auth.purge().await.unwrap();
+    assert_eq!(w.count("SELECT count(*) FROM iam.totp").await, 0);
+
+    // Ein bestätigtes bleibt.
+    w.with_totp(&session).await;
+    w.sql("UPDATE iam.totp SET created_at = now() - interval '1 year'")
+        .await;
+    w.auth.purge().await.unwrap();
+    assert_eq!(w.count("SELECT count(*) FROM iam.totp").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn setting_up_totp_needs_a_recent_login() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("UPDATE iam.sessions SET created_at = now() - interval '9 minutes'")
+        .await;
+    let app = w.begin_totp(&session).await.unwrap();
+    let code = app.code(&mut w, 0).await;
+    let state = "SELECT t::text FROM iam.totp t";
+    let before: String = sqlx::query_scalar(state)
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+    w.sql("UPDATE iam.sessions SET created_at = now() - interval '601 seconds'")
+        .await;
+    assert_error!(w.begin_totp(&session).await, AuthError::LoginTooOld);
+    assert_error!(w.confirm(&session, &code).await, AuthError::LoginTooOld);
+    let after: String = sqlx::query_scalar(state)
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    // Die Session selbst gilt weiter, und eine neue Anmeldung genügt.
+    assert!(w.resolves(&session).await);
+    let fresh = w.log_in(1, 2).await.unwrap();
+    w.confirm(&fresh, &code).await.unwrap();
+
+    for unknown in ["", "x", &B64.encode([7; 32])] {
+        assert_error!(w.auth.start_totp(unknown).await, AuthError::Unauthenticated);
+        assert_error!(
+            w.auth.finish_totp(unknown, &code).await,
+            AuthError::Unauthenticated
+        );
+    }
+    w.sql("UPDATE iam.accounts SET status = 'locked'").await;
+    assert_error!(w.begin_totp(&fresh).await, AuthError::Unauthenticated);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn totp_needs_a_passkey() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    w.sql("DELETE FROM iam.passkeys").await;
+    assert_error!(w.begin_totp(&session).await, AuthError::ChangeNotAllowed);
+    assert_eq!(w.count("SELECT count(*) FROM iam.totp").await, 0);
+}
+
+/// Nach außen gleich: Name, Code, TOTP oder Status falsch.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn rejected_totp_logins_look_the_same() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    w.member(&admin, "eva", "viewer", 2).await;
+    let app = w.with_totp(&session).await;
+    let code = app.code(&mut w, 0).await;
+    let wrong = app.code(&mut w, FAR).await;
+    let sessions = "SELECT count(*) FROM iam.sessions";
+    let before = w.count(sessions).await;
+    let api = AuthApi(w.auth.clone());
+    let mut answers = Vec::new();
+    let long = "a".repeat(100_000);
+    for (name, code) in [
+        ("admin", wrong.as_str()),
+        ("admin", ""),
+        ("admin", long.as_str()),
+        ("eva", &code),
+        ("niemand", &code),
+        ("", &code),
+        ("Admin", &code),
+        ("admin\0", &code),
+        (&long, &code),
+    ] {
+        let request = Request::new(LoginWithTotpRequest {
+            user_name: name.into(),
+            code: code.into(),
+        });
+        let status = api.login_with_totp(request).await.unwrap_err();
+        answers.push((
+            status.code(),
+            status.message().to_owned(),
+            status.details().to_vec(),
+        ));
+    }
+    for status in ["disabled", "locked"] {
+        sqlx::query("UPDATE iam.accounts SET status = $1")
+            .bind(status)
+            .execute(&mut w.owner)
+            .await
+            .unwrap();
+        let request = Request::new(LoginWithTotpRequest {
+            user_name: "admin".into(),
+            code: code.clone(),
+        });
+        let status = api.login_with_totp(request).await.unwrap_err();
+        answers.push((
+            status.code(),
+            status.message().to_owned(),
+            status.details().to_vec(),
+        ));
+    }
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
+    assert_eq!(w.count(sessions).await, before);
+    // Gezählt haben nur die drei für das aktive Konto mit TOTP.
+    assert_eq!(w.failures().await, 3);
+    w.sql("UPDATE iam.accounts SET status = 'active'").await;
+    assert!(w.totp_login("admin", &code).await.is_ok());
+    assert_eq!(w.failures().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn failures_slow_down_only_totp() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let app = w.with_totp(&session).await;
+    let wrong = app.code(&mut w, FAR).await;
+    for failures in 1..=4 {
+        assert_error!(w.totp_login("admin", &wrong).await, AuthError::Rejected);
+        assert_eq!((w.failures().await, w.pause().await), (failures, 0));
+    }
+    for (failures, seconds) in [
+        (5, 60),
+        (6, 120),
+        (7, 240),
+        (8, 480),
+        (9, 960),
+        (10, 1920),
+        (11, 3600),
+        (12, 3600),
+    ] {
+        assert_error!(w.totp_login("admin", &wrong).await, AuthError::Rejected);
+        assert_eq!(w.failures().await, failures);
+        let pause = w.pause().await;
+        assert!(
+            (seconds - 30..=seconds).contains(&pause),
+            "{failures}: {pause}"
+        );
+        // Gebremst zählt nichts, weder der richtige noch der falsche Code.
+        let right = app.code(&mut w, 0).await;
+        for code in [&right, &wrong] {
+            assert_error!(w.totp_login("admin", code).await, AuthError::Rejected);
+        }
+        assert_eq!(w.failures().await, failures);
+        assert!(w.pause().await <= pause, "die Bremse verlängert sich nicht");
+        w.sql("UPDATE iam.totp SET locked_until = now()").await;
+    }
+
+    // Der Passkey bleibt frei und löst die Bremse nicht.
+    assert_error!(w.totp_login("admin", &wrong).await, AuthError::Rejected);
+    assert!(w.log_in(1, 2).await.is_ok());
+    assert_eq!(w.failures().await, 13);
+    let right = app.code(&mut w, 0).await;
+    assert_error!(w.totp_login("admin", &right).await, AuthError::Rejected);
+
+    // Erst eine Anmeldung mit TOTP setzt zurück.
+    w.sql("UPDATE iam.totp SET locked_until = now()").await;
+    let right = app.code(&mut w, 0).await;
+    w.totp_login("admin", &right).await.unwrap();
+    assert_eq!((w.failures().await, w.pause().await), (0, 0));
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_code_counts_once_even_in_parallel() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let app = w.with_totp(&session).await;
+    let code = app.code(&mut w, 0).await;
+    let before = w.count("SELECT count(*) FROM iam.sessions").await;
+    let login = || w.totp_login("admin", &code);
+    let (a, b, c, d) = tokio::join!(login(), login(), login(), login());
+    let results = [a, b, c, d];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    for result in results {
+        assert!(matches!(result, Ok(_) | Err(AuthError::Rejected)));
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM iam.sessions").await,
+        before + 1
+    );
+}
+
+/// Parallel geraten: Kein Versuch entgeht der Zählung.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn parallel_failures_are_all_counted() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let app = w.with_totp(&session).await;
+    let wrong = app.code(&mut w, FAR).await;
+    let login = || w.totp_login("admin", &wrong);
+    let _ = tokio::join!(login(), login(), login(), login());
+    assert_eq!(w.failures().await, 4);
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn unreadable_secrets_are_an_internal_error() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let admin = w.principal(&session).await;
+    let eva = w.member(&admin, "eva", "viewer", 2).await;
+    let app = w.with_totp(&session).await;
+    let code = app.code(&mut w, 0).await;
+    let request = || {
+        Request::new(LoginWithTotpRequest {
+            user_name: "admin".into(),
+            code: code.clone(),
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let other_key = Auth::new(
+        w.app.clone(),
+        channel(dir.path().join("keiner.sock"), "iam"),
+        new_key(&dir.path().join("key")),
+    );
+    let status = AuthApi(other_key)
+        .login_with_totp(request())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+
+    // Geheimnis des Admins in die Zeile von eva kopiert: Sie kann damit nichts anfangen.
+    w.with_totp(&eva.session).await;
+    w.sql(
+        "UPDATE iam.totp t SET secret = o.secret FROM iam.totp o JOIN iam.accounts a
+         ON a.id = o.account_id WHERE a.user_name = 'admin' AND t.account_id <> o.account_id",
+    )
+    .await;
+    assert_error!(w.totp_login("eva", &code).await, AuthError::Secret(_));
+    assert_eq!(
+        w.count("SELECT sum(failures)::bigint FROM iam.totp").await,
+        0
+    );
+    assert!(w.totp_login("admin", &code).await.is_ok());
+}
+
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn no_totp_secret_is_stored_in_plain_text() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let setup = w.auth.start_totp(session.session.expose()).await.unwrap();
+    let app = App::scan(&setup);
+    for confirmed in [false, true] {
+        if confirmed {
+            let code = app.code(&mut w, 0).await;
+            w.confirm(&session, &code).await.unwrap();
+        }
+        let dump: String = sqlx::query_scalar(
+            "SELECT string_agg(row::text, ' ') FROM (
+                 SELECT t::text AS row FROM iam.totp t
+                 UNION ALL SELECT o::text FROM iam.audit_outbox o
+                 UNION ALL SELECT s::text FROM iam.sessions s
+                 UNION ALL SELECT c::text FROM iam.ceremonies c) rows",
+        )
+        .fetch_one(&mut w.owner)
+        .await
+        .unwrap();
+        assert!(dump.contains("k1"), "Gegenprobe");
+        let raw = app.totp.secret().as_bytes();
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let base64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
+        let dump = dump.to_lowercase();
+        for notation in [setup.secret.as_str(), &hex, &base64, &B64.encode(raw)] {
+            assert!(!dump.contains(&notation.to_lowercase()));
+        }
+        // Auch nicht als Bytes eines Textes in einer Bytefolge.
+        let text_hex: String = setup.secret.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(!dump.contains(&text_hex));
+    }
+}
+
+/// Wartet, bis eine Verbindung von iam wirklich an einer Sperre hängt.
+async fn wait_until_blocked(pool: &PgPool) {
+    let waiting = "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+         WHERE NOT l.granted AND a.usename = 'iam_app' AND a.datname = current_database()";
+    for _ in 0..400 {
+        let found: i64 = sqlx::query_scalar(waiting).fetch_one(pool).await.unwrap();
+        if found > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("es wartet keine Verbindung");
+}
+
+/// Das Aufräumen löscht den Versuch, während er bestätigt wird.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn a_deleted_attempt_is_never_confirmed() {
+    let mut w = world().await;
+    let (_, session) = w.set_up().await;
+    let app = w.begin_totp(&session).await.unwrap();
+    let code = app.code(&mut w, 0).await;
+    w.sql("DELETE FROM iam.audit_outbox").await;
+    w.sql("BEGIN").await;
+    w.sql("DELETE FROM iam.totp").await;
+    let (pool, auth) = (w.app.clone(), w.auth.clone());
+    let release = async {
+        wait_until_blocked(&pool).await;
+        w.owner.execute("COMMIT").await.unwrap();
+    };
+    let (confirmed, ()) = tokio::join!(auth.finish_totp(session.session.expose(), &code), release);
+    assert_error!(confirmed, AuthError::ChangeNotAllowed);
+    assert!(w.events().await.is_empty());
+}
+
+/// Sonst verriete die Wartezeit gleichzeitiger Versuche, ob es das Konto gibt.
+#[tokio::test]
+#[ignore = "braucht flagme_test"]
+async fn attempts_for_an_unknown_name_queue_like_for_an_account() {
+    let w = world().await;
+    w.set_up().await;
+    for name in ["admin", "niemand"] {
+        // Hält die Sperre, die ein erster Versuch mit diesem Namen nähme.
+        let mut first = w.app.begin().await.unwrap();
+        let account: Uuid = sqlx::query_scalar(
+            "SELECT coalesce((SELECT id FROM iam.accounts WHERE user_name = $1), md5($1)::uuid)",
+        )
+        .bind(name)
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(account)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        let (pool, auth) = (w.app.clone(), w.auth.clone());
+        let mut second = tokio::spawn(async move { auth.login_with_totp(name, "123456").await });
+        wait_until_blocked(&pool).await;
+        // Ein anderer unbekannter Name wartet nicht mit.
+        assert_error!(w.totp_login("andere", "123456").await, AuthError::Rejected);
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+        assert!(waited.is_err(), "{name} wartet nicht");
+        first.rollback().await.unwrap();
+        assert_error!(second.await.unwrap(), AuthError::Rejected);
     }
 }
