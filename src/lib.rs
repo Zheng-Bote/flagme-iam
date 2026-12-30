@@ -25,7 +25,7 @@ pub fn migrator() -> Migrator {
 }
 
 /// Schemaversion, die dieser Stand des Service mindestens braucht.
-pub const MIN_SCHEMA_VERSION: i64 = 6;
+pub const MIN_SCHEMA_VERSION: i64 = 7;
 
 #[cfg(test)]
 mod tests {

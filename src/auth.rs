@@ -480,8 +480,9 @@ impl Auth {
         Ok(())
     }
 
-    /// Außer dem Sperren eines Kontos löscht nur dies mehrere Zeilen auf einmal; beide nehmen
-    /// Sessions in der Reihenfolge ihrer ID, damit sie sich nicht verklemmen. Läuft, bis der Service endet.
+    /// Außer dem Sperren eines Kontos und dem Zurücksetzen seiner Faktoren löscht nur dies
+    /// mehrere Zeilen auf einmal. Alle nehmen TOTP vor den Sessions und Sessions in der
+    /// Reihenfolge ihrer ID, damit sie sich nicht verklemmen. Läuft, bis der Service endet.
     pub async fn run_purge(&self) {
         loop {
             tokio::time::sleep(PURGE_INTERVAL).await;
